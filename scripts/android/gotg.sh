@@ -16,6 +16,7 @@ Uso: scripts/android/gotg.sh <comando>
 
 Preparo (uma vez)
   preparar              baixa SDL2 e wgpu-native e confere o Android SDK, o NDK e o clang
+  situacao              mostra o que já está feito e qual é o próximo passo
   emulador              mostra se o aparelho ou emulador ligado serve (processador, Android, Vulkan, memória)
 
 Do disco ao aplicativo
@@ -32,6 +33,9 @@ Depuração
   depurar               abre o lldb ligado ao jogo que está rodando
   travou                traduz a última queda para nomes de função
   sincronizar           traz do aparelho o código que faltou e refaz a tradução
+
+LAN (2 jogadores: host e um cliente)
+  igualdade [quadros]   grava no PC e repete no aparelho, conferindo se os dois jogam exatamente igual
 
 Desempenho
   desempenho            traz as medições de CPU, GPU e RAM e mostra o gargalo
@@ -322,9 +326,52 @@ demo() {
   rodar PS2_PERF=1
 }
 
+# O LAN troca só os comandos dos controles, então os dois lados precisam calcular o mesmo jogo. Este teste prova isso entre o PC e o aparelho:
+# a gravação guarda os controles por quadro e uma soma do estado a cada 15 quadros (runtime/src/quick_keys.inc, frame_check).
+igualdade() {
+  local quadros="${1:-3600}" exe="$ROOT/build/native-$JOGO/ps2run" d="$ROOT/build/igualdade" f linha
+  [ -x "$exe" ] || erro "ainda não há tradução de $JOGO. Rode: gotg.sh traduzir sua.iso"
+  aparelho
+  rm -rf "$d"; mkdir -p "$d"
+  local toques=(--press 300:start)
+  for ((f = 600; f < quadros; f += 300)); do toques+=(--press "$f:cross"); done
+  echo "gravando $quadros quadros no PC"
+  "$exe" --disc "$ROOT/games/$JOGO/disc.iso" --game-dir "$ROOT/games/$JOGO" --memcard "$d/cartao.ps2" --rtc 1700000000 --record "$d/teste.inputs" --frames "$quadros" "${toques[@]}" > "$d/pc.log" 2>&1 \
+    || erro "a gravação no PC falhou (build/igualdade/pc.log)"
+  adb_ push "$d/teste.inputs" "$(pasta_app)/teste.inputs" > /dev/null
+  [ ! -f "$d/teste.inputs.ps2" ] || adb_ push "$d/teste.inputs.ps2" "$(pasta_app)/teste.inputs.ps2" > /dev/null
+  abrir PS2_NO_LIMIT=1 --replay "$(pasta_app)/teste.inputs" > /dev/null
+  echo "repetindo no aparelho (não toque nele)"
+  for ((f = 0; f < 600; ++f)); do
+    linha=$(adb_ logcat -d -s GuardianGlobe:V | tr -d '\r' | grep -oE '\[replay\] (same to the end|DIFFERENT|ended early).*|\[ee\] halted: .*' | head -1 || true)
+    [ -z "$linha" ] || break
+    sleep 2
+  done
+  case "$linha" in
+    *"same to the end"*) echo "IGUAL: $linha" ;;
+    "") erro "sem resposta em 20 minutos. Veja: gotg.sh registro" ;;
+    *) erro "DIFERENTE ou interrompido: $linha" ;;
+  esac
+}
+
+situacao() {
+  local proximo= abi
+  marca() { if [ "$1" = 1 ]; then echo "  [x] $2"; else echo "  [ ] $2"; [ -n "$proximo" ] || proximo="$3"; fi; }
+  sim() { "$@" > /dev/null 2>&1 && echo 1 || echo 0; }
+  echo "Jogo: $JOGO"
+  marca "$(sim test -f "$TERCEIROS/wgpu-native-android/x86_64/lib/libwgpu_native.a" -a -f "$TERCEIROS/SDL2-src/CMakeLists.txt" -a -f "$ROOT/android/local.properties")" "PC preparado" preparar
+  marca "$(sim test -f "$ROOT/build/apk/gotg-demo-x86_64.apk")" "programa de teste compilado para o emulador" demo
+  marca "$(sim test -f "$ROOT/generated/$JOGO/units.hpp" -a -x "$ROOT/build/native-$JOGO/ps2run")" "jogo traduzido" "traduzir sua.iso"
+  marca "$(sim test -f "$ROOT/games/$JOGO/$JOGO.ps2")" "jogado no PC" jogar-linux
+  for abi in x86_64 arm64-v8a; do
+    marca "$(sim test -f "$ROOT/build/apk/gotg-$JOGO-$abi.apk")" "APK do jogo para $abi" "$([ $abi = x86_64 ] && echo compilar || echo compilar celular)"
+  done
+  echo "  Próximo passo: gotg.sh ${proximo:-igualdade, e depois o LAN (docs/LAN-2-jogadores.md)}"
+}
+
 comando="${1:-ajuda}"; [ $# -eq 0 ] || shift
 case "$comando" in
-  preparar|emulador|traduzir|compilar|instalar|registro|rodar|depurar|travou|sincronizar|desempenho|perfil|memoria|demo|ajuda) "$comando" "$@" ;;
+  preparar|situacao|igualdade|emulador|traduzir|compilar|instalar|registro|rodar|depurar|travou|sincronizar|desempenho|perfil|memoria|demo|ajuda) "$comando" "$@" ;;
   jogar-linux) jogar_linux "$@" ;;
   iso) enviar_iso "$@" ;;
   sem-limite) rodar PS2_NO_LIMIT=1 PS2_PERF=1 "$@" ;;

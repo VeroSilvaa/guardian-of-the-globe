@@ -4,6 +4,8 @@ Port do projeto [EliasM108/guardian-of-the-globe](https://github.com/EliasM108/g
 
 Todos os comandos são de `scripts/android/gotg.sh`, na pasta do projeto.
 
+`scripts/android/gotg.sh situacao` mostra em que etapa você está e o próximo passo.
+
 ## 1. Preparar o PC (uma vez)
 
 Linux Mint 22:
@@ -69,6 +71,12 @@ O desempenho do emulador não prevê o do celular. Use o emulador para corrigir 
 
     gotg.sh compilar celular
     gotg.sh instalar
+
+## 7. LAN: 2 jogadores
+
+Um host e um cliente. O jogo só aceita dois controles, então não há terceiro jogador. O plano está em `docs/LAN-2-jogadores.md`. Antes de começar, este teste precisa passar:
+
+    gotg.sh igualdade
 
 ## O que mudou no código
 
