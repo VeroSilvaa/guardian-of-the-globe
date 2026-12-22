@@ -80,7 +80,7 @@ baixar() {
   if [ -f "$3" ] && [ "$(sha256sum "$3" | cut -d' ' -f1)" = "$2" ]; then return; fi
   mkdir -p "$(dirname "$3")"
   echo "baixando ${1##*/}"
-  curl -fL --retry 4 --retry-delay 3 --connect-timeout 30 -o "$3.parte" "$1" || erro "não foi possível baixar $1"
+  curl -fL --progress-bar --retry 4 --retry-delay 3 --connect-timeout 30 -o "$3.parte" "$1" || erro "não foi possível baixar $1"
   [ "$(sha256sum "$3.parte" | cut -d' ' -f1)" = "$2" ] || { rm -f "$3.parte"; erro "${1##*/} veio diferente do esperado (SHA-256)"; }
   mv "$3.parte" "$3"
 }
@@ -116,6 +116,7 @@ preparar() {
   baixar "$base/wgpu-linux-x86_64-release.zip" 95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a "$ROOT/downloads/wgpu-linux-x86_64-release.zip"
   baixar "$base/wgpu-android-x86_64-release.zip" ef16fc0644bf0e308a39ac4516742da8e22d8c201d3a542cc5baf533d272c491 "$ROOT/downloads/wgpu-android-x86_64-release.zip"
   baixar "$base/wgpu-android-aarch64-release.zip" 721741f1b05a20c1738166bedf7a5efb2ba4b382da689526d3fc33de22bdd573 "$ROOT/downloads/wgpu-android-aarch64-release.zip"
+  mkdir -p "$TERCEIROS/wgpu-native" "$TERCEIROS/wgpu-native-android"/{x86_64,arm64-v8a}
   [ -f "$TERCEIROS/wgpu-native/lib/libwgpu_native.a" ] || unzip -oq "$ROOT/downloads/wgpu-linux-x86_64-release.zip" -d "$TERCEIROS/wgpu-native"
   [ -f "$TERCEIROS/wgpu-native-android/x86_64/lib/libwgpu_native.a" ] || unzip -oq "$ROOT/downloads/wgpu-android-x86_64-release.zip" -d "$TERCEIROS/wgpu-native-android/x86_64"
   [ -f "$TERCEIROS/wgpu-native-android/arm64-v8a/lib/libwgpu_native.a" ] || unzip -oq "$ROOT/downloads/wgpu-android-aarch64-release.zip" -d "$TERCEIROS/wgpu-native-android/arm64-v8a"
