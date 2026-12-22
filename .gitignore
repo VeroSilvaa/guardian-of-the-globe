@@ -87,3 +87,14 @@ settings.json
 /Saves/
 
 /toolpack/
+
+# Android
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/app/.cxx/
+/android/local.properties
+/android/.idea/
+/third_party/SDL2-src/
+/third_party/wgpu-native-android/
+/downloads/

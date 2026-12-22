@@ -1,0 +1,170 @@
+package io.github.gotg.android;
+
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.os.BatteryManager;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Debug;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.view.InputDevice;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.widget.TextView;
+import java.io.File;
+import java.util.ArrayList;
+import org.libsdl.app.SDLActivity;
+
+/**
+ * O jogo. O SDL cuida da janela, do som e dos controles; o codigo nativo comeca em host/android_main.cpp.
+ *
+ * Extras aceitos (usados pelo gotg.sh): "env" = "PS2_X=1;PS2_Y=2" (as chaves PS2_* do programa) e "args" = opcoes de linha de
+ * comando separadas por "|" (por exemplo "--load-state|newest").
+ */
+public class GameActivity extends SDLActivity {
+    static native void nativePad(int buttons, int lx, int ly, int rx, int ry);
+    static native boolean nativeMenuOpen();
+    static native String nativePerfText();
+    static native void nativeDevice(int graphicsKb, int thermal, int batteryDecidegrees);
+
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private HandlerThread measureThread;
+    private Handler measure;
+    private TextView perf;
+    private boolean measuring;
+
+    @Override
+    protected String[] getLibraries() { return new String[] {"SDL2", "main"}; }
+
+    @Override
+    public void loadLibraries() {
+        super.loadLibraries();
+        // antes do codigo do jogo comecar: ele le as chaves uma unica vez
+        nativeSetenv("PS2_PERF", Options.prefs(this).getBoolean(Options.PERF, true) ? "1" : "0");
+        nativeSetenv("PS2_VU_RECORD", folder("vu1"));
+        nativeSetenv("PS2_VU0_RECORD", folder("vu0"));
+        nativeSetenv("TMPDIR", getCacheDir().getPath());
+        String extra = getIntent().getStringExtra("env");
+        if (extra == null) return;
+        for (String entry : extra.split(";")) {
+            int equals = entry.indexOf('=');
+            if (equals > 0 && entry.startsWith("PS2_")) nativeSetenv(entry.substring(0, equals), entry.substring(equals + 1));
+        }
+    }
+
+    private String folder(String name) {
+        File f = new File(Options.found(this), name);
+        f.mkdirs();
+        return f.getPath();
+    }
+
+    @Override
+    protected String[] getArguments() {
+        ArrayList<String> args = new ArrayList<>();
+        String saves = Options.saves(this).getPath();
+        String[] fixed = {"--disc", Options.iso(this).getPath(), "--fullscreen", "--memcard", saves + "/" + BuildConfig.JOGO + ".ps2",
+                "--quick-dir", saves, "--game-dir", Options.found(this).getPath(), "--misses", Options.found(this).getPath() + "/misses.txt"};
+        for (String a : fixed) args.add(a);
+        String extra = getIntent().getStringExtra("args");
+        if (extra != null && !extra.isEmpty()) for (String a : extra.split("\\|")) args.add(a);
+        return args.toArray(new String[0]);
+    }
+
+    @Override
+    protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        if (mBrokenLibraries || mLayout == null) return;
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        ViewGroup.LayoutParams full = new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        if (Options.prefs(this).getBoolean(Options.TOUCH, true)) mLayout.addView(new TouchPad(this), full);
+        String env = getIntent().getStringExtra("env");
+        measuring = Options.prefs(this).getBoolean(Options.PERF, true) || (env != null && env.contains("PS2_PERF=1"));
+        if (measuring) {
+            perf = new TextView(this);
+            perf.setTypeface(Typeface.MONOSPACE);
+            perf.setTextSize(10);
+            perf.setTextColor(Color.WHITE);
+            perf.setBackgroundColor(0x90000000);
+            perf.setPadding(10, 4, 10, 4);
+            perf.setClickable(false);
+            mLayout.addView(perf, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (!measuring || measureThread != null) return;
+        measureThread = new HandlerThread("medidor");
+        measureThread.start();
+        measure = new Handler(measureThread.getLooper());
+        measure.post(deviceTask);
+        ui.post(textTask);
+    }
+
+    @Override
+    protected void onPause() {
+        ui.removeCallbacks(textTask);
+        if (measureThread != null) measureThread.quitSafely();
+        measureThread = null;
+        super.onPause();
+    }
+
+    private final Runnable textTask = new Runnable() {
+        @Override
+        public void run() {
+            perf.setText(nativePerfText());
+            ui.postDelayed(this, 1000);
+        }
+    };
+
+    // memoria de video, temperatura: so o Java consegue perguntar. Fora da tela, porque a leitura da memoria demora
+    private final Runnable deviceTask = new Runnable() {
+        @Override
+        public void run() {
+            Debug.MemoryInfo info = new Debug.MemoryInfo();
+            Debug.getMemoryInfo(info);
+            int graphics = -1, thermal = -1, battery = -1;
+            try {
+                graphics = Integer.parseInt(info.getMemoryStat("summary.graphics"));
+            } catch (NumberFormatException ignored) {
+            }
+            if (Build.VERSION.SDK_INT >= 29) {
+                PowerManager power = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                if (power != null) thermal = power.getCurrentThermalStatus();
+            }
+            Intent status = getApplicationContext().registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (status != null) battery = status.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1);
+            nativeDevice(graphics, thermal, battery);
+            Handler h = measure;
+            if (h != null) h.postDelayed(this, 5000);
+        }
+    };
+
+    /** Voltar abre e fecha o menu rapido do jogo (F1): salvar, carregar, resolucao, sair. */
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getKeyCode() == KeyEvent.KEYCODE_BACK && !fromGamepad(event)) {
+            if (event.getAction() == KeyEvent.ACTION_UP) toggleMenu();
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    private static boolean fromGamepad(KeyEvent e) {
+        return (e.getSource() & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD || (e.getSource() & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK;
+    }
+
+    static void toggleMenu() {
+        onNativeKeyDown(KeyEvent.KEYCODE_F1);
+        onNativeKeyUp(KeyEvent.KEYCODE_F1);
+    }
+}

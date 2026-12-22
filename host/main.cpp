@@ -652,6 +652,10 @@ static int run_threads_headless(const std::function<int()> &emulate) {
     std::_Exit(result);
 }
 
+#ifdef __ANDROID__
+#define main ps2run_main  // SDL's Java activity calls SDL_main (host/android_main.cpp), which calls this
+int ps2run_main(int argc, char **argv);
+#endif
 int main(int argc, char **argv) {
     // first: what can go wrong from here on is reported (crash::install), and this thread keeps stack for the report
 #ifdef _WIN32

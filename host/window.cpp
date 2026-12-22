@@ -46,6 +46,10 @@
 #include <vector>
 
 #include "keymap.hpp"
+#include "perfmon.hpp"
+#ifdef __ANDROID__
+#include "android_host.hpp"
+#endif
 #include <atomic>
 #include "quickmenu.hpp"
 #include "ps2/crash.hpp"
@@ -278,6 +282,9 @@ bool g_beep_on = true;
 // nothing until its buttons are all let go (the Enter or Cross that chose "Resume" must not reach the game).
 quickmenu::Menu g_menu;
 std::atomic<bool> g_menu_hold{false};
+// Android: the app is in the background. The emulation waits at the end of its frame as it does for the menu, and the window thread
+// sleeps inside SDL until the app comes back.
+std::atomic<bool> g_app_paused{false};
 std::string g_key_note;  // the keys page's message line: what the last change did
 bool g_menu_redraw = false;  // show the picture again: the panel changed while the game sends none
 quickmenu::Picture g_menu_picture;
@@ -367,6 +374,13 @@ bool attach_gpu() {
         target.kind = ps2::WindowTarget::Win32;
         target.display = info.info.win.hinstance;
         target.surface = info.info.win.window;
+        break;
+#endif
+#if defined(SDL_VIDEO_DRIVER_ANDROID)
+    case SDL_SYSWM_ANDROID:
+        target.kind = ps2::WindowTarget::Android;
+        target.surface = info.info.android.window;  // the ANativeWindow; null while the app is in the background
+        if (!target.surface) return false;
         break;
 #endif
     default: return false;
@@ -841,7 +855,12 @@ void read_keyboard(std::uint16_t &pressed, std::uint8_t &lx, std::uint8_t &ly, s
     const Uint8 *keys = SDL_GetKeyboardState(nullptr);
     // mouse buttons only count while the window is the one in front (a click on another window is not for the game)
     const bool focus = !g_window || (SDL_GetWindowFlags(g_window) & SDL_WINDOW_INPUT_FOCUS);
+#ifdef __ANDROID__
+    const Uint32 mouse = 0;  // a finger on the screen arrives as the left mouse button (the quick menu uses it), which must not be Square
+    (void)focus;
+#else
     const Uint32 mouse = focus ? SDL_GetMouseState(nullptr, nullptr) : 0;
+#endif
     const Uint32 now = SDL_GetTicks();
     const auto down = [&](int input) {
         switch (input) {
@@ -910,6 +929,9 @@ void poll_port(int port) {
     std::uint8_t l2 = 0xFF, r2 = 0xFF;
     std::uint8_t lx = 0x80, ly = 0x80, rx = 0x80, ry = 0x80;
     if (port == 0) read_keyboard(pressed, lx, ly, rx, ry);
+#ifdef __ANDROID__
+    if (port == 0) android_host::read_touch_pad(pressed, lx, ly, rx, ry);
+#endif
     if (pad) {
         for (const PadBinding &b : kPadButtons)
             if (b.button != SDL_CONTROLLER_BUTTON_BACK && SDL_GameControllerGetButton(pad, b.button)) pressed |= g_pad_mask[&b - kPadButtons];
@@ -1526,6 +1548,22 @@ void poll() {
             ps2::halt("window closed");
             close_menu("the window was closed");  // a game that waits for the menu must go on to see the halt
         }
+#ifdef __ANDROID__
+        // The system takes the drawing surface away when the app leaves the screen: the swap chain goes first (SDL holds the Java side
+        // until this thread sleeps), and a new one is made on the new surface when the app is back. Nothing else is lost.
+        if (e.type == SDL_APP_WILLENTERBACKGROUND) {
+            g_app_paused.store(true, std::memory_order_release);
+            if (g_gpu_present) ps2::detach_window();
+            ps2::flush_memory_card();  // the system may end an app in the background without a word
+            std::fprintf(stderr, "[android] in the background: the game waits\n");
+        }
+        if (e.type == SDL_APP_DIDENTERFOREGROUND) {
+            if (g_gpu_present && !attach_gpu()) std::fprintf(stderr, "[android] no surface after coming back: no picture until the next resume\n");
+            g_app_paused.store(false, std::memory_order_release);
+            g_menu_redraw = true;
+            std::fprintf(stderr, "[android] back on the screen\n");
+        }
+#endif
         if (menu_event(e)) continue;
         if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_F11 && !e.key.repeat) toggle_fullscreen();
         // F1 the quick menu (menu_event), F5 quick save, F8 quick load, F9 "something is wrong here" (the game's own buttons: keys.ini,
@@ -1841,9 +1879,10 @@ void on_vblank() {
 
 // The quick menu with threads: the emulation thread waits here, at the end of its frame, until the menu closes.
 void hold_for_menu() {
-    if (!g_menu_hold.load(std::memory_order_acquire)) return;
+    const auto held = [] { return g_menu_hold.load(std::memory_order_acquire) || g_app_paused.load(std::memory_order_acquire); };
+    if (!held()) return;
     const double since = audio_seconds();
-    while (g_menu_hold.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    while (held()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
     if (g_pipe) g_pipe->note_wait(audio_seconds() - since);  // the wait is no slowness of the game: no stretched sound after it
     g_last = 0;
 }
@@ -2042,6 +2081,10 @@ void finish_audio() {
 }
 
 void poll_input() { poll(); }
+
+#ifdef __ANDROID__
+bool android_host::menu_is_open() { return g_menu_hold.load(std::memory_order_acquire); }
+#endif
 
 bool open_window(bool fullscreen) {
     const std::string script = ps2::os::env("PS2_PAD_SCRIPT"), pad_log = ps2::os::env("PS2_PAD_LOG"), no_beep = ps2::os::env("PS2_NO_BEEP");
@@ -2267,7 +2310,7 @@ void watchdog() {
         const std::uint64_t frame = ps2::frames_run();
         const auto now = std::chrono::steady_clock::now();
         const int stalled = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(now - since).count());
-        if (g_menu_hold.load()) since = now;  // the game waits for the quick menu: no stall
+        if (g_menu_hold.load() || g_app_paused.load()) since = now;  // the game waits for the quick menu: no stall
         if (frame != seen) {
             if (reported) std::fprintf(stderr, "[watchdog] the game runs again at frame %llu after %d s\n", static_cast<unsigned long long>(frame), stalled);
             seen = frame;
@@ -2305,6 +2348,7 @@ int run_window(const std::function<int()> &emulate) {
         ps2::post_present();
         const auto t1 = WaitLog::Clock::now();
         pace();
+        if (perfmon::on()) perfmon::emulation_frame(std::chrono::duration<double, std::milli>(t1 - t0).count(), WaitLog::ms(t1), queued_ms());
         hold_for_menu();
         if (ps2::hitch::on()) {  // PS2_HITCH_LOG=<ms>: a frame of the emulation thread that took long, and what it waited for (docs/hitches.md)
             static auto last = WaitLog::Clock::now();
@@ -2325,6 +2369,7 @@ int run_window(const std::function<int()> &emulate) {
             g_waits.emulation_frame();
         }
     };
+    perfmon::start(ps2::quick_folder("desempenho"));  // PS2_PERF=1: processor, graphics and memory, once a second (host/perfmon.cpp)
     ps2::start_render_thread();
     if (!std::getenv("PS2_NO_VU_THREAD")) {
         ps2::start_vu_thread();
@@ -2370,6 +2415,7 @@ int run_window(const std::function<int()> &emulate) {
     }
     emulation.join();
     ps2::flush_memory_card();
+    perfmon::stop();
     finish_audio();
 #ifdef __APPLE__
     destroy_metal_view();
@@ -2377,5 +2423,8 @@ int run_window(const std::function<int()> &emulate) {
     if (g_card.state.load() == 0) SDL_Quit();  // a key card still open is on a thread inside SDL: the program ends without taking SDL down under it
     if (ps2::g_options.on_exit) ps2::g_options.on_exit();  // the host's log copy hands over the last lines before the process ends
     std::fflush(nullptr);
+#ifdef __ANDROID__
+    android_host::finish_activity();
+#endif
     std::_Exit(result);
 }

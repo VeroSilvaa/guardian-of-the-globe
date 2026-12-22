@@ -1,0 +1,78 @@
+plugins {
+    id 'com.android.application'
+}
+
+// Passados pelo scripts/android/gotg.sh; os valores daqui valem ao abrir a pasta android/ no Android Studio.
+def option = { String name, String value -> project.hasProperty(name) ? project.property(name).toString() : value }
+def root = rootProject.projectDir.parentFile            // a pasta do repositorio
+def game = option('jogo', 'ben10')                      // games/<jogo> e generated/<jogo>
+def abis = option('abi', 'x86_64').split(',')           // x86_64 = emulador, arm64-v8a = celular
+def generated = new File(root, "generated/${game}")
+def sdl = new File(root, 'third_party/SDL2-src')
+
+// O codigo compilado so serve para o disco do qual foi traduzido: o app compara este nome com o da ISO antes de abrir o jogo.
+def systemCnf = new File(root, "games/${game}/disc/SYSTEM.CNF")
+def boot = systemCnf.exists() ? ((systemCnf.getText('ISO-8859-1') =~ /(?i)BOOT2\s*=\s*cdrom0:[\\\/]*([^;\s]+)/).with { it.find() ? it.group(1).toUpperCase() : '' }) : ''
+
+android {
+    namespace 'io.github.gotg.android'
+    compileSdk 35
+    ndkVersion '27.2.12479018'
+
+    defaultConfig {
+        applicationId 'io.github.gotg.android'
+        minSdk option('minApi', '29').toInteger()
+        targetSdk 35
+        versionCode 1
+        versionName '1.0.1-android1'
+        buildConfigField 'String', 'JOGO', "\"${game}\""
+        buildConfigField 'String', 'PROGRAMA', "\"${boot}\""
+        ndk { abiFilters(*abis) }
+        externalNativeBuild {
+            cmake {
+                // sempre otimizado: sem otimizacao o jogo traduzido nao chega perto da velocidade normal
+                arguments '-DCMAKE_BUILD_TYPE=RelWithDebInfo',
+                          '-DANDROID_STL=c++_static',
+                          '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON',
+                          "-DPS2_GENERATED=${generated}",
+                          "-DPS2_SDL2_SOURCE=${sdl}",
+                          "-DPS2_ANDROID_DEBUG=${option('passoapasso', 'OFF')}"
+                targets 'main', 'SDL2'
+            }
+        }
+    }
+
+    buildFeatures { buildConfig true }
+
+    sourceSets {
+        main.java.srcDirs = ['src/main/java', new File(sdl, 'android-project/app/src/main/java')]
+    }
+
+    externalNativeBuild {
+        cmake {
+            path new File(root, 'CMakeLists.txt')
+            version '3.22.1'
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.debug   // uso pessoal: instala direto no seu aparelho
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+    lint { abortOnError false }
+}
+
+gradle.taskGraph.whenReady {
+    if (!new File(generated, 'units.hpp').exists())
+        throw new GradleException("Falta o codigo traduzido em ${generated}. Rode: scripts/android/gotg.sh traduzir sua.iso")
+    if (!new File(sdl, 'CMakeLists.txt').exists())
+        throw new GradleException("Falta o SDL2 em ${sdl}. Rode: scripts/android/gotg.sh preparar")
+}

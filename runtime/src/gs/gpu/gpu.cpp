@@ -4162,6 +4162,9 @@ bool init(Mode m) {
     if (std::string backend = os::env("PS2_GPU_BACKEND"); !backend.empty()) {
         for (char &c : backend) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         if (backend == "vulkan") order.push_back({WGPUInstanceBackend_Vulkan, "Vulkan"}), forced = true;
+#ifdef __ANDROID__
+        else if (backend == "gl" || backend == "gles") order.push_back({WGPUInstanceBackend_GL, "OpenGL ES"}), forced = true;
+#endif
         else if (backend == "dx12" || backend == "d3d12") order.push_back({WGPUInstanceBackend_DX12, "Direct3D 12"}), forced = true;
         else std::fprintf(stderr, "[gpu] PS2_GPU_BACKEND=%s is not vulkan, dx12 or d3d12: ignored\n", os::env("PS2_GPU_BACKEND").c_str());
     }
@@ -4175,6 +4178,8 @@ bool init(Mode m) {
             order.push_back({WGPUInstanceBackend_DX12, "Direct3D 12"});
             order.push_back({WGPUInstanceBackend_Vulkan, "Vulkan"});
         }
+#elif defined(__ANDROID__)
+        order.push_back({WGPUInstanceBackend_Vulkan, "Vulkan"});  // OpenGL ES only when asked for (PS2_GPU_BACKEND=gl): many drivers offer too few storage buffers
 #else
         order.push_back({WGPUInstanceBackend_Primary, "the best API"});
 #endif
@@ -5144,6 +5149,11 @@ bool attach_surface(const SurfaceTarget &target) {
     WGPUSurfaceSourceMetalLayer metal = WGPU_SURFACE_SOURCE_METAL_LAYER_INIT;
     metal.layer = target.surface;
     sd.nextInChain = &metal.chain;
+#elif defined(__ANDROID__)
+    if (target.kind != SurfaceTarget::Android || !target.surface) return false;
+    WGPUSurfaceSourceAndroidNativeWindow native = WGPU_SURFACE_SOURCE_ANDROID_NATIVE_WINDOW_INIT;
+    native.window = target.surface;
+    sd.nextInChain = &native.chain;
 #else
     WGPUSurfaceSourceXlibWindow xlib = WGPU_SURFACE_SOURCE_XLIB_WINDOW_INIT;
     WGPUSurfaceSourceWaylandSurface wayland = WGPU_SURFACE_SOURCE_WAYLAND_SURFACE_INIT;
@@ -5255,6 +5265,7 @@ bool attach_surface(const SurfaceTarget &target) {
     rd.vertex.module = module;
     rd.vertex.entryPoint = view("vs");
     rd.fragment = &fragment;
+    if (g_blit) wgpuRenderPipelineRelease(g_blit);  // a second surface (Android gives a new one after every pause)
     g_blit = wgpuDeviceCreateRenderPipeline(g_device, &rd);
     wgpuShaderModuleRelease(module);
     if (const std::string path = os::env("PS2_BLIT_CHECK"); !path.empty() && !g_blit_ref) {
@@ -5274,6 +5285,8 @@ bool attach_surface(const SurfaceTarget &target) {
         std::fprintf(stderr, "[gpu] blit check against %s (%zu bytes)%s\n", path.c_str(), ref_text.size(), g_blit_ref ? "" : ": not made");
     }
     wgpuPipelineLayoutRelease(pipeline_layout);
+    if (g_blit_group) wgpuBindGroupRelease(g_blit_group);
+    if (g_blit_params) wgpuBufferRelease(g_blit_params);
     g_blit_params = make_buffer(32, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
     WGPUBindGroupEntry be[2] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
     be[0].binding = 0;
@@ -5288,6 +5301,16 @@ bool attach_surface(const SurfaceTarget &target) {
     bd.entries = be;
     g_blit_group = wgpuDeviceCreateBindGroup(g_device, &bd);
     return g_blit != nullptr;
+}
+
+// The window is going away while the game stays. present() shows nothing until attach_surface has the next window.
+void detach_surface() {
+    if (!g_surface) return;
+    post::drain();  // no present may be in flight on it
+    wgpuSurfaceUnconfigure(g_surface);
+    wgpuSurfaceRelease(g_surface);
+    g_surface = nullptr;
+    ++g_picture_epoch;
 }
 
 void resize_surface(std::uint32_t width, std::uint32_t height) {
