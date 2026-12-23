@@ -2140,6 +2140,9 @@ bool open_window(bool fullscreen) {
     Uint32 flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0u);
 #ifdef __APPLE__
     if (!std::getenv("PS2_SDL_RENDERER")) flags |= SDL_WINDOW_METAL;
+#elif defined(__ANDROID__)
+    // without this SDL makes an EGL surface on the window, and Vulkan then refuses it (ERROR_NATIVE_WINDOW_IN_USE_KHR)
+    if (!std::getenv("PS2_SDL_RENDERER")) flags |= SDL_WINDOW_VULKAN;
 #endif
     g_game_title = ps2::os::env("PS2_WINDOW_TITLE");
     const bool title_only = !g_game_title.empty() && ps2::os::env("PS2_TITLE_ONLY") == "1";

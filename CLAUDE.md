@@ -11,7 +11,8 @@ Recompilador de *Ben 10: Protector of Earth* (PS2) para Linux, portado para Andr
 ## Estado
 - Feito: port C++, app Android, controles na tela, medidor de CPU/GPU/RAM, scripts, programa de teste.
 - Testado só no Linux: caminho completo com `tests/demo`, pausa e retorno do vídeo, medidor, gravação e repetição.
-- **Nunca executado em Android.** O APK ainda não foi gerado: o código nativo foi compilado contra os cabeçalhos do bionic, não com o NDK, e o Java contra a API 35. Os primeiros erros de Gradle ou NDK são esperados e devem ser corrigidos aqui.
+- Emulador x86_64 (Android 15, Vulkan 1.3): o APK de `tests/demo` compila com o NDK, roda a 60 fps, volta do segundo plano e passa em `igualdade` (1800 quadros). O jogo (SLUS_216.61) também: chega à primeira fase, a mais de 200 fps sem limite, e passa em 6000 quadros de repetição gravada no PC. Falta testar no emulador: toque nos botões, som e o resto do jogo; arm64 ainda não foi compilado.
+- A janela Android precisa de `SDL_WINDOW_VULKAN` (`host/window.cpp`): sem isso o SDL cria uma superfície EGL e o Vulkan recusa a janela.
 - LAN: nada implementado.
 
 ## Comandos
