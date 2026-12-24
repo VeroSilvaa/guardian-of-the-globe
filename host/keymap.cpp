@@ -168,6 +168,8 @@ const char *sharp_2d_word(int sharp) {
 
 std::string with_sharp_2d(const std::string &file_text, int sharp) { return with_line(file_text, "sharp2d", std::string("sharp_2d = ") + sharp_2d_word(sharp)); }
 
+std::string with_language(const std::string &file_text, bool portuguese) { return with_line(file_text, "language", std::string("language = ") + (portuguese ? "portuguese" : "english")); }
+
 bool is_reserved(int input) {
     return input == SDL_SCANCODE_F1 || input == SDL_SCANCODE_F2 || input == SDL_SCANCODE_F3 || input == SDL_SCANCODE_F4 || input == SDL_SCANCODE_F6 || input == SDL_SCANCODE_F5 || input == SDL_SCANCODE_F8 || input == SDL_SCANCODE_F9 || input == SDL_SCANCODE_F11;
 }
@@ -290,6 +292,13 @@ void parse(const std::string &text, Config &config, std::vector<std::string> &pr
                 if (v == squash(sharp_2d_word(i)) || v == std::to_string(i)) found = i;
             if (found < 0) bad("sharp_2d is soft, sharp or sharpest, ignored");
             else config.sharp_2d = found;
+            continue;
+        }
+        if (name == "language") {
+            const std::string v = squash(value);
+            if (v == "english" || v == "en") config.language = 0;
+            else if (v == "portuguese" || v == "pt" || v == "ptbr") config.language = 1;
+            else bad("language is english or portuguese, ignored");
             continue;
         }
         if (name == "pace") {

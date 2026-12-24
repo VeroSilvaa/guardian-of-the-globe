@@ -1,4 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Guardian of the Globe</string>
+    <string name="sem_iso">ISO not found in %1$s.\n\nCopy your game\'s .iso file to:\n%2$s</string>
+    <string name="iso_errada">The ISO in %1$s is %2$s, but this app was made for %3$s.</string>
+    <string name="precisa_permissao">The game is read from the %1$s folder of your storage. Allow access to files so the app can open it.</string>
+    <string name="permitir">Allow</string>
+    <string name="tentar">Try again</string>
+    <string name="sair">Exit</string>
 </resources>

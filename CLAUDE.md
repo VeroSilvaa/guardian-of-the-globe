@@ -11,9 +11,13 @@ Recompilador de *Ben 10: Protector of Earth* (PS2) para Linux, portado para Andr
 ## Estado
 - Feito: port C++, app Android, controles na tela, medidor de CPU/GPU/RAM, scripts, programa de teste.
 - Testado só no Linux: caminho completo com `tests/demo`, pausa e retorno do vídeo, medidor, gravação e repetição.
-- Emulador x86_64 (Android 15, Vulkan 1.3): o APK de `tests/demo` compila com o NDK, roda a 60 fps, volta do segundo plano e passa em `igualdade` (1800 quadros). O jogo (SLUS_216.61) também: chega à primeira fase, a mais de 200 fps sem limite, e passa em 6000 quadros de repetição gravada no PC. Falta testar no emulador: toque nos botões, som e o resto do jogo; arm64 ainda não foi compilado.
+- Emulador x86_64 (Android 15, Vulkan 1.3): o APK de `tests/demo` compila com o NDK, roda a 60 fps, volta do segundo plano e passa em `igualdade` (1800 quadros). O jogo (SLUS_216.61) também: chega à primeira fase, a mais de 200 fps sem limite, e passa em 6000 quadros de repetição gravada no PC. Falta testar no emulador: botões de toque do jogo (os toques no menu já passaram), Quick Save/Load, som e o resto do jogo; arm64 ainda não foi compilado.
 - A janela Android precisa de `SDL_WINDOW_VULKAN` (`host/window.cpp`): sem isso o SDL cria uma superfície EGL e o Vulkan recusa a janela.
-- LAN: nada implementado.
+- Sem tela inicial: `StartActivity` confere a permissão e a ISO em `/sdcard/B10` e abre o jogo. "More Settings" (Options e pausa) abre o menu de `host/quickmenu.cpp`; Update instala um APK mais novo achado em `B10`.
+- Memory card: `runtime/src/game_menu.cpp` esconde e responde as telas de formatar, criar save e avisos. Cartão danificado, cheio e sobrescrever save continuam aparecendo.
+- O jogo não precisa do analógico direito (na horizontal troca de alien, como L2/R2; R3 transforma, como R1): por decisão do usuário, ele não aparece na tela.
+- Repetição (`--replay`): use junto a cópia do cartão feita na gravação (`--memcard X.inputs.ps2`), senão diverge no quadro 75.
+- LAN: nada implementado. Decidido: item LAN abaixo de Continue no menu do jogo, com o fluxo do Darkwatch (`/home/veridiano/Darkwatch-Android`) e a aparência do Ben 10; veja `docs/LAN-2-jogadores.md`.
 
 ## Comandos
 `scripts/android/gotg.sh situacao` mostra o próximo passo; `ajuda` lista tudo. Guia: `android/LEIA-ME.md`.

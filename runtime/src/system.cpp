@@ -10,6 +10,7 @@
 #include "iop/sio2.hpp"
 #include "iop/spu2.hpp"
 #include "ipu/ipu.hpp"
+#include "ps2/game_menu.hpp"
 #include "ps2/crash.hpp"
 #include "ps2/disc.hpp"
 #include "ps2/ee_live.hpp"
@@ -84,6 +85,7 @@ namespace quick {
 // Called by vblank with the pad state the host asked for; a recording notes it, a replay replaces it by the recorded one. `apply` is the
 // set of ports (bit 0 = port 1) that must be given to the game: the ones the host changed, and all of them at the first frame.
 void pads_hook(PadSample (&pads)[2], unsigned &apply);
+bool replaying();
 // every frame: the checkpoints of a recording or a replay
 void frame_check();
 bool vblank_tick();
@@ -213,6 +215,14 @@ void latch_pads() {
         g_pad_dirty = 0;
     }
     quick::pads_hook(pads, apply);
+    // The game's own menu can have an entry of ours, which takes some presses for itself (game_menu.cpp). It works on the state the game
+    // would get, after the recording or the replay, so a replay goes the same way.
+    static PadSample raw = pads[0], given = pads[0];  // (port 1 is plugged in from the start, before the host has said anything)
+    if (apply & 1u) raw = pads[0];
+    pads[0] = raw;
+    game_menu::filter_pad(pads[0].buttons, pads[0].axes[3], quick::replaying());
+    if (!(pads[0] == given)) apply |= 1u;
+    if (apply & 1u) given = pads[0];
     for (int p = 0; p < 2; ++p) {
         if (!(apply & (1u << p))) continue;
         iop::sio2::set_buttons(p, pads[p].buttons);

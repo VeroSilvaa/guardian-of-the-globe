@@ -2,6 +2,7 @@
 #include "big_stack_thread.hpp"
 #include "stick_map.hpp"
 
+#include "ps2/game_menu.hpp"
 #include "ps2/system.hpp"
 
 #ifdef _WIN32
@@ -51,6 +52,7 @@
 #include "android_host.hpp"
 #endif
 #include <atomic>
+#include "gameart.hpp"
 #include "quickmenu.hpp"
 #include "ps2/crash.hpp"
 #include "ps2/hitch.hpp"
@@ -175,7 +177,7 @@ const char *pad_target_name(std::uint16_t m) {
 std::string pad_holder_text(std::uint16_t mask) {
     for (int i = 0; i < 8; ++i)
         if (g_pad_mask[i] == mask) return kPadPhysName[i];
-    return "Unassigned";
+    return "-";
 }
 
 void pad_map_save() {
@@ -280,12 +282,18 @@ bool g_beep_on = true;
 // emulation thread waits at the end of its frame (on_vblank), so the game stands still and makes no sound, and the window thread keeps
 // drawing the last picture with the panel over it. The game's controller ports get nothing while it is open, and after it a port gets
 // nothing until its buttons are all let go (the Enter or Cross that chose "Resume" must not reach the game).
-quickmenu::Menu g_menu;
+#ifdef __ANDROID__
+quickmenu::Menu g_menu(true);
+#else
+quickmenu::Menu g_menu(false);
+#endif
+bool g_portuguese = false;  // the language of the quick menu (keys.ini: language = english / portuguese, else the system's)
+const char *say(const char *english, const char *portuguese) { return g_portuguese ? portuguese : english; }
 std::atomic<bool> g_menu_hold{false};
 // Android: the app is in the background. The emulation waits at the end of its frame as it does for the menu, and the window thread
 // sleeps inside SDL until the app comes back.
 std::atomic<bool> g_app_paused{false};
-std::string g_key_note;  // the keys page's message line: what the last change did
+std::string g_key_note;  // the menu's message line: what the last change did
 bool g_menu_redraw = false;  // show the picture again: the panel changed while the game sends none
 quickmenu::Picture g_menu_picture;
 SDL_Texture *g_menu_texture = nullptr;  // the panel for the SDL renderer (PS2_SDL_RENDERER=1)
@@ -672,6 +680,12 @@ void load_keys() {
     g_keys = config;
     if (!g_look_forced && config.look >= 0) g_look = config.look;
     g_keys.look = g_look;
+    if (config.language >= 0) {
+        g_portuguese = config.language == 1;
+    } else if (SDL_Locale *system = SDL_GetPreferredLocales()) {
+        g_portuguese = system->language && std::strcmp(system->language, "pt") == 0;
+        SDL_free(system);
+    }
     ps2::set_video_options(g_look == 1 ? 29u : 0u);
     remember_keys_time();
     std::fprintf(stderr, "[keys] %s: %s%zu problem%s; mouse stick %s\n", g_keys_path.c_str(), have ? "read, " : "defaults, ", problems.size(),
@@ -759,7 +773,7 @@ void show_key_card(const char *why) {
     reload_keys_if_changed();
     g_card.text = keymap::card_text(g_keys);
     if (!g_keys_path.empty())
-        g_card.text += "\nTo change keys: \"Change keys\" in the quick menu, or edit this file (the game reads it again when you come back):\n" + g_keys_path + "\n";
+        g_card.text += "\nTo change keys: edit this file (the game reads it again when you come back):\n" + g_keys_path + "\n";
     if (g_notice_text == kStartNotice) {
         g_notice_text.clear();
         refresh_title();
@@ -1047,6 +1061,11 @@ void window_pixels(int &w, int &h) {
     else SDL_GetWindowSizeInPixels(g_window, &w, &h);
 }
 
+const char *pad_label(int row) {
+    static const char *const portuguese[6] = {"X", "C\u00edrculo", "Quadrado", "Tri\u00e2ngulo", "L1", "R1"};
+    return g_portuguese ? portuguese[row] : kPadActLabel[row];
+}
+
 // Makes the panel (the menu, or the note after it) for the window's size and hands it to the one who draws (or takes it away).
 void menu_paint(bool show_again = true) {
     if (show_again) g_menu_redraw = true;
@@ -1062,19 +1081,17 @@ void menu_paint(bool show_again = true) {
     if (g_menu.is_open()) {
         g_scale_now = g_scale_next = static_cast<int>(ps2::video_scale());
         quickmenu::Values v;
-        v.look = keymap::look_name(g_look);
-        v.scale_now = g_scale_now;
-        v.scale_next = g_scale_next;
-        v.scale_locked = false;
-        v.sharp_now = g_sharp_now;
-        v.sharp_next = g_sharp_next;
-        v.sharp_locked = g_sharp_locked;
-        v.fullscreen = SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN;
-        if (g_menu.on_keys_page()) {
-            if (g_menu.on_pad_page()) { for (int a = 0; a < 6; ++a) v.key_rows.push_back({kPadActLabel[a], pad_holder_text(kPadActMask[a])}); }
-            else for (int a = 0; a < keymap::kChangeableCount; ++a) v.key_rows.push_back({keymap::action_label(a), keymap::keys_text(g_keys, a)});
-            v.key_note = g_key_note;
-        }
+        v.portuguese = g_portuguese;
+        v.look = g_look;
+        v.scale = g_scale_next;
+        v.sharp = g_sharp_next;
+#ifdef __ANDROID__
+        v.touch = android_host::touch_controls();
+        v.meter = android_host::meter();
+#endif
+        if (g_menu.on_buttons_page())
+            for (int a = 0; a < quickmenu::kButtonRows; ++a) v.buttons.push_back({pad_label(a), pad_holder_text(kPadActMask[a])});
+        v.note = g_key_note;
         g_menu.draw(w, h, v, g_menu_picture);
     } else {
         quickmenu::Menu::draw_note(w, h, g_note_text, g_menu_picture);
@@ -1131,9 +1148,12 @@ void open_menu(const char *why) {
     reload_keys_if_changed();
     g_note_text.clear();
     g_key_note.clear();
+    gameart::look();
     g_menu.open();
-    g_menu.set_key_rows(keymap::kChangeableCount);
     g_menu_hold.store(true, std::memory_order_release);
+#ifdef __ANDROID__
+    android_host::menu_shown(true);
+#endif
     g_menu_opened_ticks = SDL_GetTicks();
     SDL_SetRelativeMouseMode(SDL_FALSE);  // the pointer can click the entries
     SDL_ShowCursor(SDL_ENABLE);
@@ -1154,6 +1174,9 @@ void close_menu(const char *why) {
     apply_mouse_mode();
     std::fprintf(stderr, "[menu] the quick menu closes (%s) after %.1f s; the game goes on\n", why, (SDL_GetTicks() - g_menu_opened_ticks) / 1000.0);
     g_menu_hold.store(false, std::memory_order_release);
+#ifdef __ANDROID__
+    android_host::menu_shown(false);
+#endif
 }
 
 void close_menu_if_open(const char *why) { close_menu(why); }
@@ -1164,118 +1187,51 @@ void set_notice(const std::string &text) {
     refresh_title();
 }
 
-// the lines of keys.ini for these buttons, written with the keys now in force (comments and every other line stay as they are)
-void write_key_lines(const std::vector<int> &actions) {
-    if (actions.empty()) return;
-    rewrite_keys_file(
-        [&](const std::string &text) {
-            std::string out = text;
-            for (int a : actions) out = keymap::with_inputs(out, a, g_keys.inputs[a]);
-            return out;
-        },
-        "new keys");
-}
-
-// the key card's and the menu's idea of a mouse button
-int mouse_input(Uint8 button) {
-    switch (button) {
-    case SDL_BUTTON_LEFT: return keymap::kMouseLeft;
-    case SDL_BUTTON_MIDDLE: return keymap::kMouseMiddle;
-    case SDL_BUTTON_RIGHT: return keymap::kMouseRight;
-    case SDL_BUTTON_X1: return keymap::kMouseX1;
-    case SDL_BUTTON_X2: return keymap::kMouseX2;
-    default: return 0;
-    }
-}
-
-// The keys page waits for a key: the next key or mouse button (wheel too) is the highlighted button's new key. Esc or a controller button
-// cancels. Always true for the events that belong to input (nothing reaches the game).
-bool pad_capture_event(const SDL_Event &e) {
+// The buttons page waits for a button of the controller; Esc, or a tap on a touch screen, cancels. Always true for the events that belong
+// to input (nothing reaches the game).
+bool capture_event(const SDL_Event &e) {
+    const auto finish = [](const std::string &note) {
+        g_menu.stop_capture();
+        g_key_note = note;
+        menu_paint();
+    };
     switch (e.type) {
     case SDL_KEYDOWN:
-        if (e.key.repeat) return true;
-        if (e.key.keysym.scancode == SDL_SCANCODE_ESCAPE) {
-            g_menu.stop_capture();
-            g_key_note = "Nothing changed.";
-            menu_paint();
-        }
+        if (!e.key.repeat && e.key.keysym.scancode == SDL_SCANCODE_ESCAPE) finish("");
         return true;
+    case SDL_MOUSEBUTTONDOWN: finish(""); return true;
     case SDL_CONTROLLERBUTTONDOWN: {
         int phys = -1;
         for (int i = 0; i < 8; ++i)
             if (kPadButtons[i].button == e.cbutton.button) phys = i;
-        const int row = g_menu.key_row();
-        if (phys < 0 || row < 0 || row >= 6) {
-            g_menu.stop_capture();
-            g_key_note = "That button cannot be used here (code " + std::to_string(static_cast<int>(e.cbutton.button)) + ").";
-            menu_paint();
+        const int row = g_menu.button_row();
+        if (phys < 0 || row < 0 || row >= quickmenu::kButtonRows) {
+            finish(say("That button cannot be used here", "Esse bot\u00e3o n\u00e3o pode ser usado"));
             return true;
         }
-        const std::uint16_t want = kPadActMask[row];
-        if (g_pad_mask[phys] == want) { g_menu.stop_capture(); g_key_note = std::string(kPadActLabel[row]) + " is already " + kPadPhysName[phys]; menu_paint(); return true; }
-        const std::uint16_t old = g_pad_mask[phys];
+        const std::uint16_t want = kPadActMask[row], old = g_pad_mask[phys];
+        if (old == want) {
+            finish("");
+            return true;
+        }
         for (int i = 0; i < 8; ++i)
-            if (i != phys && g_pad_mask[i] == want) g_pad_mask[i] = 0;
-        std::string lost_note;
-        for (int a = 0; a < 6; ++a)
-            if (old != 0 && old != want && kPadActMask[a] == old) lost_note = std::string(" (") + kPadActLabel[a] + " is now unassigned)";
+            if (i != phys && g_pad_mask[i] == want) g_pad_mask[i] = old;  // the two buttons change places
         g_pad_mask[phys] = want;
-        g_menu.stop_capture();
         pad_map_save();
-        g_key_note = std::string(kPadActLabel[row]) + " = " + kPadPhysName[phys] + lost_note;
-        std::fprintf(stderr, "[menu] controller: %s\n", g_key_note.c_str());
-        menu_paint();
+        std::fprintf(stderr, "[menu] controller: %s = %s\n", kPadActLabel[row], kPadPhysName[phys]);
+        finish("");
         return true;
     }
-    case SDL_KEYUP: case SDL_MOUSEBUTTONDOWN: case SDL_MOUSEBUTTONUP: case SDL_MOUSEMOTION: case SDL_MOUSEWHEEL:
+    case SDL_KEYUP: case SDL_MOUSEBUTTONUP: case SDL_MOUSEMOTION: case SDL_MOUSEWHEEL:
     case SDL_CONTROLLERBUTTONUP: case SDL_CONTROLLERAXISMOTION: return true;
     default: return false;
     }
 }
 
-bool capture_event(const SDL_Event &e) {
-    if (g_menu.on_pad_page()) return pad_capture_event(e);
-    int input = 0;
-    switch (e.type) {
-    case SDL_KEYDOWN:
-        if (e.key.repeat) return true;
-        if (e.key.keysym.scancode == SDL_SCANCODE_ESCAPE) {
-            g_menu.stop_capture();
-            g_key_note = "Nothing changed.";
-            menu_paint();
-            return true;
-        }
-        input = e.key.keysym.scancode;
-        break;
-    case SDL_MOUSEBUTTONDOWN: input = mouse_input(e.button.button); break;
-    case SDL_MOUSEWHEEL: input = e.wheel.y > 0 ? keymap::kWheelUp : e.wheel.y < 0 ? keymap::kWheelDown : 0; break;
-    case SDL_CONTROLLERBUTTONDOWN:
-        g_menu.stop_capture();
-        g_key_note = "Nothing changed.";
-        menu_paint();
-        return true;
-    case SDL_KEYUP: case SDL_MOUSEBUTTONUP: case SDL_MOUSEMOTION: case SDL_CONTROLLERBUTTONUP: case SDL_CONTROLLERAXISMOTION: return true;
-    default: return false;
-    }
-    if (input == 0) return true;
-    std::vector<int> changed;
-    std::string message;
-    const int action = g_menu.key_row();
-    if (!keymap::assign_input(g_keys, action, input, changed, message)) {
-        g_key_note = message;  // (it stays waiting)
-    } else {
-        g_menu.stop_capture();
-        g_key_note = message;
-        write_key_lines(changed);
-        std::fprintf(stderr, "[menu] keys: %s\n", message.c_str());
-    }
-    menu_paint();
-    return true;
-}
-
 // what an entry does; step is -1 or 1 for left and right (Enter and a click go forward)
 void menu_command(quickmenu::Command c, int step) {
     using quickmenu::Command;
+    if (c != Command::none) g_key_note.clear();
     switch (c) {
     case Command::none: menu_paint(); return;  // (Quit asked once: the entry shows the question)
     case Command::resume: close_menu("Resume"); return;
@@ -1289,7 +1245,15 @@ void menu_command(quickmenu::Command c, int step) {
         g_note_wanted = true;
         ps2::quick_request(ps2::QuickKey::load);
         return;
-    case Command::look: cycle_look(step); break;
+    case Command::language:
+        g_portuguese = !g_portuguese;
+        g_keys.language = g_portuguese ? 1 : 0;
+        rewrite_keys_file([](const std::string &t) { return keymap::with_language(t, g_portuguese); }, "language");
+        break;
+    case Command::look:
+        if (g_scale_next >= 3) g_key_note = say("Only at 1x or 2x resolution", "S\u00f3 na resolu\u00e7\u00e3o 1x ou 2x");
+        else cycle_look(step);
+        break;
     case Command::scale:
         g_scale_now = g_scale_next = (static_cast<int>(ps2::video_scale()) - 1 + step + 4) % 4 + 1;
         ps2::set_video_scale(static_cast<std::uint32_t>(g_scale_next));
@@ -1300,37 +1264,32 @@ void menu_command(quickmenu::Command c, int step) {
         break;
     case Command::sharp_2d:
         if (g_sharp_locked) {
-            set_notice("Text and menus are set by PS2_SHARP_2D; remove it to choose here");
+            g_key_note = "PS2_SHARP_2D";
             break;
         }
         g_sharp_next = (g_sharp_next + step + 3) % 3;
         g_keys.sharp_2d = g_sharp_next;
         rewrite_keys_file([](const std::string &t) { return keymap::with_sharp_2d(t, g_sharp_next); }, "2D art filter");
         set_notice(std::string("Text and menus: ") + keymap::sharp_2d_word(g_sharp_next) + (g_sharp_next == g_sharp_now ? "" : ", used when the game starts the next time"));
+        if (g_sharp_next != g_sharp_now) g_key_note = say("Used the next time the game starts", "Vale na pr\u00f3xima vez que abrir o jogo");
         std::fprintf(stderr, "[menu] 2D art %s for the next start (this run: %s)\n", keymap::sharp_2d_word(g_sharp_next), keymap::sharp_2d_word(g_sharp_now));
         break;
     case Command::fullscreen: toggle_fullscreen(); break;
-    case Command::change_keys: g_key_note.clear(); break;  // (the menu has switched to its keys page)
-    case Command::key_tab:
-        g_menu.toggle_pad();
-        g_menu.set_key_rows(g_menu.on_pad_page() ? 6 : keymap::kChangeableCount);
-        g_key_note.clear();
+    case Command::buttons: case Command::button_edit: break;  // (the menu has switched to its page, or the line waits for a button now)
+    case Command::button_defaults:
+        for (std::size_t i = 0; i < kPadCount; ++i) g_pad_mask[i] = kPadButtons[i].mask;
+        pad_map_save();
         break;
-    case Command::key_edit: g_key_note.clear(); break;     // (the highlighted line waits for a key now)
-    case Command::key_defaults: {
-        if (g_menu.on_pad_page()) {
-            for (std::size_t i = 0; i < kPadCount; ++i) g_pad_mask[i] = kPadButtons[i].mask;
-            pad_map_save();
-            g_key_note = "The default controller buttons are back.";
-            break;
-        }
-        std::vector<int> changed;
-        keymap::restore_default_inputs(g_keys, changed);
-        write_key_lines(changed);
-        g_key_note = changed.empty() ? "These are the default keys already." : "The default keys are back.";
-        std::fprintf(stderr, "[menu] the default keys are back (%zu button%s changed)\n", changed.size(), changed.size() == 1 ? "" : "s");
+#ifdef __ANDROID__
+    case Command::touch: android_host::set_touch_controls(!android_host::touch_controls()); break;
+    case Command::meter: android_host::set_meter(!android_host::meter()); break;
+    case Command::update:
+        ps2::flush_memory_card();  // the installer ends this program
+        android_host::look_for_update(g_portuguese);
         break;
-    }
+#else
+    case Command::touch: case Command::meter: case Command::update: break;
+#endif
     case Command::keys:
         // the menu stays open behind the card (the game keeps holding); the card's own buttons close it when they save or load
         show_key_card("Keys in the quick menu");
@@ -1377,6 +1336,14 @@ bool menu_pointer_select() {
     return g_menu.select_at(x * pw / std::max(ww, 1), y * ph / std::max(wh, 1));
 }
 
+bool menu_pointer_on_hint() {
+    int x = 0, y = 0, ww = 1, wh = 1, pw = 0, ph = 0;
+    SDL_GetMouseState(&x, &y);
+    SDL_GetWindowSize(g_window, &ww, &wh);
+    window_pixels(pw, ph);
+    return g_menu.hint_at(x * pw / std::max(ww, 1), y * ph / std::max(wh, 1));
+}
+
 // Keys, buttons and the mouse for the menu. True when the event was the menu's (while it is open every key and button is).
 bool menu_event(const SDL_Event &e) {
     using quickmenu::Command;
@@ -1399,11 +1366,13 @@ bool menu_event(const SDL_Event &e) {
     }
     const auto side = [](int step) { menu_command(g_menu.side(), step); };
     const auto move = [](int step) {
+        g_key_note.clear();
         g_menu.move(step);
         menu_paint();
     };
     // Esc, Circle, the right mouse button: one page back on the keys page, else the menu closes
     const auto back = [](const char *why) {
+        g_key_note.clear();
         if (g_menu.back()) menu_paint();
         else close_menu(why);
     };
@@ -1454,7 +1423,7 @@ bool menu_event(const SDL_Event &e) {
         case SDL_CONTROLLER_BUTTON_DPAD_LEFT: side(-1); break;
         case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: side(1); break;
         case SDL_CONTROLLER_BUTTON_A: menu_command(g_menu.choose(), 1); break;  // Cross (the bottom button)
-        case SDL_CONTROLLER_BUTTON_B: back("Circle"); break;              // Circle (the right one)
+        case SDL_CONTROLLER_BUTTON_B: case SDL_CONTROLLER_BUTTON_Y: back("Triangle"); break;  // Triangle leaves a menu of this game; Circle too
         case SDL_CONTROLLER_BUTTON_GUIDE: close_menu("the Guide button"); break;
         case SDL_CONTROLLER_BUTTON_START: close_menu("Start"); break;
         default: break;
@@ -1475,7 +1444,7 @@ bool menu_event(const SDL_Event &e) {
         return true;
     case SDL_MOUSEBUTTONDOWN:
         if (e.button.button == SDL_BUTTON_LEFT && menu_pointer_select()) menu_command(g_menu.choose(), 1);
-        else if (e.button.button == SDL_BUTTON_RIGHT) back("the right mouse button");
+        else if (e.button.button == SDL_BUTTON_RIGHT || menu_pointer_on_hint()) back("the right mouse button");
         return true;
     case SDL_MOUSEBUTTONUP: return true;
     case SDL_MOUSEWHEEL:
@@ -1493,7 +1462,8 @@ void show_notice() {
         if (g_note_wanted && n.kind > 0) {  // the answer to a save or load that the menu asked for: shown over the picture for a moment
             g_note_wanted = false;
             if (!g_menu.is_open()) {
-                g_note_text = n.text;
+                const auto is = [&](const char *t) { return n.text.rfind(t, 0) == 0; };
+                g_note_text = is("Saved") ? say("Saved", "Salvo") : is("Loaded") ? say("Loaded", "Carregado") : is("No quick save") ? say("No quick save yet", "Nada salvo ainda") : n.text;
                 g_note_until = SDL_GetTicks() + 2500;
                 menu_paint(false);
             }
@@ -1612,6 +1582,17 @@ void poll() {
     poll_port(0);
     poll_port(1);
     show_notice();
+    if (ps2::game_menu::take_open_request()) open_menu("More Settings in the game's menu");
+    if (static bool looked = false; !looked && ps2::game_menu::art_ready()) {  // the main menu's pictures are gone in a level: keep them now
+        looked = true;
+        gameart::look();
+    }
+#ifdef __ANDROID__
+    if (std::string note; android_host::take_note(note)) {
+        g_key_note = note;
+        if (g_menu.is_open()) menu_paint();
+    }
+#endif
     if (g_menu_redraw) menu_show_again();
     if (ps2::hitch::on() && ps2::hitch::ms_since(after_events) > ps2::hitch::threshold_ms() / 3)
         std::fprintf(stderr, "[hitch] reading the controllers and the notice took %.1f ms%s", ps2::hitch::ms_since(after_events), "\n");

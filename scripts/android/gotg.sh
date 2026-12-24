@@ -24,7 +24,7 @@ Do disco ao aplicativo
   jogar-linux           joga no PC; o que faltar na tradução é aprendido enquanto você joga
   compilar [emulador|celular]   gera o APK (padrão: emulador, x86_64)
   instalar              instala o último APK
-  iso <sua.iso>         envia a ISO para o app
+  iso <sua.iso>         envia a ISO para a pasta B10 do aparelho, de onde o app lê
   demo                  faz tudo acima com um programa de teste próprio, sem precisar do jogo
 
 Depuração
@@ -214,9 +214,10 @@ enviar_iso() {
   [ $# -ge 1 ] && [ -e "$1" ] || erro "diga onde está a ISO: gotg.sh iso /caminho/jogo.iso"
   aparelho
   adb_ shell pm path "$PKG" > /dev/null 2>&1 || erro "o app não está instalado. Rode: gotg.sh instalar"
-  # o próprio app cria a pasta dele; aberta uma vez, ela existe com o dono certo
-  if ! adb_ shell "[ -d $(pasta_app) ]"; then adb_ shell am start -n "$PKG/.LauncherActivity" > /dev/null; sleep 3; fi
-  adb_ push "$(readlink -f "$1")" "$(pasta_app)/jogo.iso"
+  adb_ shell mkdir -p /sdcard/B10
+  adb_ push "$(readlink -f "$1")" "/sdcard/B10/$JOGO.iso"
+  # a mesma permissão que o app pede ao abrir ("acesso a todos os arquivos"); no Android 10 é a de armazenamento
+  adb_ shell appops set "$PKG" MANAGE_EXTERNAL_STORAGE allow > /dev/null 2>&1 || adb_ shell pm grant "$PKG" android.permission.WRITE_EXTERNAL_STORAGE
 }
 
 registro() { aparelho; adb_ logcat -v time -s GuardianGlobe:V SDL:W AndroidRuntime:E DEBUG:F libc:F; }
@@ -340,7 +341,8 @@ igualdade() {
     || erro "a gravação no PC falhou (build/igualdade/pc.log)"
   adb_ push "$d/teste.inputs" "$(pasta_app)/teste.inputs" > /dev/null
   [ ! -f "$d/teste.inputs.ps2" ] || adb_ push "$d/teste.inputs.ps2" "$(pasta_app)/teste.inputs.ps2" > /dev/null
-  abrir PS2_NO_LIMIT=1 --replay "$(pasta_app)/teste.inputs" > /dev/null
+  # com a cópia do cartão feita na gravação: o cartão do app pode ter outro conteúdo, e o teste não deve escrever nele
+  abrir PS2_NO_LIMIT=1 --memcard "$(pasta_app)/teste.inputs.ps2" --replay "$(pasta_app)/teste.inputs" > /dev/null
   echo "repetindo no aparelho (não toque nele)"
   for ((f = 0; f < 600; ++f)); do
     linha=$(adb_ logcat -d -s GuardianGlobe:V | tr -d '\r' | grep -oE '\[replay\] (same to the end|DIFFERENT|ended early).*|\[ee\] halted: .*' | head -1 || true)

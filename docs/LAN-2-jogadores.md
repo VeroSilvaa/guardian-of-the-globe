@@ -38,7 +38,72 @@ Isso só funciona se os dois calcularem exatamente o mesmo jogo. As peças já e
 - A cada 15 quadros os lados trocam a soma de verificação. Se divergir, o jogo pausa, grava um relatório dos dois lados e o host reenvia o estado.
 - Ficam desligados durante a partida em rede: carregar estado pelo cliente, tradução durante o jogo (`PS2_EE_LIVE`, `PS2_VU_LIVE`) e o modo sem limite.
 - Minimizar o app em um lado precisa pausar o outro.
-- No Android, `INTERNET` entra no manifesto e a tela inicial ganha "Criar sala" e "Entrar", com o IP. O mesmo caminho serve para VPN, porque basta o IP.
+- No Android, `INTERNET` entra no manifesto. A entrada do LAN fica no menu do próprio jogo (seção abaixo), não na tela inicial do app. O IP digitado também serve para VPN.
+
+## Entrada pelo menu do jogo
+
+Decisão: o menu principal ganha **LAN logo abaixo de Continue**:
+
+    New Game
+    Continue
+    LAN
+    Options
+
+O fluxo segue a janela COOPERATIVE LAN do projeto `/home/veridiano/Darkwatch-Android`. A aparência é a do Ben 10: fonte, animações, navegação e janelas do próprio jogo.
+
+### Telas
+
+| Tela | Conteúdo | Ações |
+|---|---|---|
+| 1. LAN | nome do jogador, IP deste aparelho ou "sem Wi-Fi" | Criar, Entrar, Voltar |
+| 2. Entrar | hosts encontrados (nome e IP), atualizados sozinhos; campo de IP para quando a busca falha | escolher um host, Conectar, Voltar |
+| 3. Sala | situação da conexão, jogadores 1 de 2 ou 2 de 2, nome do host e do cliente, IP | Iniciar (só o host, com os dois na sala), Cancelar |
+
+- Situações da sala: criando, procurando, entrando, aguardando o segundo jogador, jogador conectado, aguardando o host iniciar, iniciando, falha com o motivo.
+- Se o outro sair ou cair, um aviso aparece sobre o jogo e a sessão termina.
+- Não há senha nem conta. O "login" é o nome mais Criar ou Entrar. O Darkwatch usa o nome do perfil do jogo; aqui o nome fica nas configurações do app, com o modelo do aparelho como valor inicial.
+
+### Aparência e navegação
+
+- Fonte do jogo, com o item escolhido em amarelo e os outros em branco, como em New Game.
+- Janela do jogo: a moldura verde de Difficulty, com a mesma animação de abrir e fechar e o personagem ao lado.
+- Rodapé e botões iguais aos do jogo: X seleciona, triângulo volta, direcional move. Usar também os sons do menu.
+- O toque direto nos itens funciona, além dos botões da tela. O campo de IP e o nome abrem o teclado do Android.
+
+### O que vem do Darkwatch
+
+Referência: `src/android/native/lan.cpp`, `src/android/src/common/lan_mode.h` e o trecho `g_lan` de `src/android/src/game/graphics.cpp`.
+
+- Aproveitar a ideia: anúncio do host por UDP a cada segundo, busca por broadcast mais pergunta direta a cada endereço da rede /24 (celulares em economia de energia perdem broadcast), IP do Wi-Fi antes do IP da rede móvel, host some da lista após 6 s sem resposta.
+- Usar portas e identificação próprias, para não misturar com o Darkwatch (9157 e 9158, `DWLAN1`).
+- Não aproveitar: a sessão (lá é o system link do próprio jogo; aqui é o lockstep da etapa 4) e o desenho em ImGui.
+- A licença do Darkwatch é MIT (`src/LICENSE`): código copiado leva o aviso de copyright, registrado no `NOTICE.md`.
+
+### Como pôr o item no menu
+
+Visto na memória do jogo (SLUS_216.61, na tela de título):
+
+- Os textos do menu não estão no executável. Eles são carregados do `GAME.WAD` com os scripts do jogo.
+- Junto de "New Game", "Continue" e "Options" existe "Level Select(debug)", um item que não aparece. Isso sugere que a lista aceita uma quarta linha, mas ainda não foi confirmado.
+- Os textos têm chaves (`Panel-LoadGame-12` é "New Game"), e a tela se chama `Ben10MainMenu`.
+
+Dois caminhos, nesta ordem:
+
+1. **Item de verdade:** descobrir como o script monta a lista e pôr LAN nela, na memória e ao carregar, sem alterar a ISO. Fonte, animação e sons vêm de graça. O item de depuração é o ponto de partida.
+2. **Reserva:** o host desenha por cima, com a fonte e as molduras lidas da ISO do usuário em tempo de execução. Nenhuma arte do jogo entra no git.
+
+### Cuidado com o lockstep
+
+As telas do LAN rodam em momentos diferentes em cada aparelho, então nada delas pode contar como partida. Ao tocar em Iniciar, o host envia o estado completo e os dois começam do mesmo quadro. A alteração do menu precisa ser igual nos dois lados e entra na comparação feita na conexão.
+
+### Etapas do menu
+
+1. Descobrir como a lista do menu é montada e mostrar LAN abaixo de Continue, sem função.
+2. Telas 1 a 3 com dados falsos, no PC e no emulador.
+3. Busca, conexão e sala de verdade entre PC e emulador.
+4. Iniciar: envio do estado e começo do lockstep (etapa 4 do plano).
+
+Em aberto: idioma dos textos. O jogo está em inglês, e é preciso conferir se a fonte dele tem acentos.
 
 ## Riscos conhecidos
 

@@ -417,6 +417,8 @@ void pads_hook(PadSample (&pads)[2], unsigned &apply) {
     g_rec.first = false;
 }
 
+bool replaying() { return g_rep.active && !g_rep.finished; }
+
 void frame_check() {
     if (g_rep.active) {
         if (g_rep.finished) return;

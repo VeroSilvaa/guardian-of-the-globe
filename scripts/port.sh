@@ -184,6 +184,8 @@ fi
 echo "${elf#$ROOT/}"
 toggles=()
 [ ! -f "$game/toggles.txt" ] || toggles=(--toggles "$game/toggles.txt")  # instructions a patch switches at run time (pnach.py)
+hooks=()
+[ ! -f "$ROOT/hooks/$(basename "$elf").txt" ] || hooks=(--hooks "$ROOT/hooks/$(basename "$elf").txt")  # places where the runtime joins in (runtime/src/game_menu.cpp)
 modules=()
 if grep -q SNR2 "$elf" || grep -qa xff2 "$elf"; then
   "${py[@]}" -I "$here/disc.py" modules "$iso" "$game/modules"
@@ -198,7 +200,7 @@ if windows=$("${py[@]}" -I "$here/windows.py" list "$elf") && [ -n "$windows" ];
   "${py[@]}" -I "$here/windows.py" trim "$game/overlays" "$game/entries.txt" || true
 fi
 
-translate() { "$tools/eerecomp" "$elf" --entries "$game/entries.txt" "${modules[@]}" "${overlays[@]}" "${toggles[@]}" --out "$generated" | tail -1; }
+translate() { "$tools/eerecomp" "$elf" --entries "$game/entries.txt" "${modules[@]}" "${overlays[@]}" "${toggles[@]}" "${hooks[@]}" --out "$generated" | tail -1; }
 
 echo "== [3/6] machine code to C++"
 touch "$game/entries.txt"

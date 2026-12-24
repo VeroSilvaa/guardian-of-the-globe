@@ -40,6 +40,15 @@ Se o emulador for do Android Studio, abra com `emulator -avd NOME -gpu host -fea
 
 Se parar no emulador: `gotg.sh sincronizar`, depois `compilar`, `instalar` e `rodar`.
 
+### No aparelho
+
+O app não tem tela inicial: o ícone abre o jogo.
+
+- **ISO**: lida direto de `B10/`, na raiz do armazenamento (`gotg.sh iso` já a coloca lá). Na primeira vez o Android pede acesso aos arquivos. Sem a ISO, aparece "ISO não encontrada em B10".
+- **More Settings**: fica em Options, abaixo de Subtitles, e no menu de pausa. O botão MENU da tela abre o mesmo menu, com idioma (inglês ou português), imagem, controles na tela, medidor e botões do controle.
+- **Update**: procura em `B10/` um APK mais novo deste app e o entrega ao instalador do Android. Não usa internet, porque o APK contém o jogo traduzido e não pode ser publicado.
+- **Save**: sempre ativo, em `Android/data/io.github.gotg.android/files/saves/ben10.ps2`. As perguntas sobre formatar o cartão e criar o save são respondidas sozinhas. O Android apaga essa pasta quando o app é desinstalado; atualizar não apaga.
+
 ## 4. Depurar
 
 | Preciso | Comando |
@@ -55,7 +64,7 @@ A pasta `android/` também abre no Android Studio.
 
 ## 5. CPU, GPU e RAM
 
-Com o "Medidor" ligado na tela inicial, um painel aparece sobre o jogo e cada segundo é gravado em um arquivo CSV.
+Com o "Medidor" ligado em More Settings, um painel aparece sobre o jogo e cada segundo é gravado em um arquivo CSV.
 
     gotg.sh desempenho                       # traz as medições e diz qual é o gargalo
     gotg.sh desempenho antes.csv depois.csv  # compara duas medições
@@ -83,6 +92,8 @@ Um host e um cliente. O jogo só aceita dois controles, então não há terceiro
 - `host/android_main.cpp`: entrada do app, registro no logcat, controles na tela.
 - `host/perfmon.cpp`: medidor de CPU, GPU e RAM (também funciona no Linux com `PS2_PERF=1`).
 - `host/window.cpp`, `runtime/src/gs/gpu/gpu.cpp`: superfície de vídeo do Android e pausa ao sair do app.
+- `hooks/`, `runtime/src/game_menu.cpp`: item More Settings nos menus do jogo e telas de memory card automáticas. O tradutor chama `game_hook` nos endereços listados em `hooks/`.
+- `host/quickmenu.cpp`, `host/gameart.cpp`: o menu, com as fontes e texturas lidas da memória do jogo.
 - `runtime/src/kernel.cpp`: troca de `std::atomic_ref`, que o NDK 27 não tem.
 - `CMakeLists.txt`, `android/`: biblioteca `libmain.so` e o aplicativo.
 - `tests/demo/`: o programa de teste.

@@ -1,0 +1,96 @@
+package io.github.gotg.android;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.provider.Settings;
+import java.io.File;
+
+/**
+ * O icone do app abre o jogo direto: nao ha tela inicial. Aqui so se confere a permissao de ler a pasta B10 e se a ISO esta la; quando
+ * falta alguma coisa aparece uma mensagem.
+ */
+public class StartActivity extends Activity {
+    private AlertDialog dialog;
+    private boolean asked;
+
+    @Override
+    protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        asked = state != null && state.getBoolean("asked");
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        out.putBoolean("asked", asked);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        check();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (dialog != null) dialog.dismiss();
+        super.onDestroy();
+    }
+
+    private void check() {
+        if (dialog != null) dialog.dismiss();
+        dialog = null;
+        if (!allowed()) {
+            show(getString(R.string.precisa_permissao, Options.FOLDER), R.string.permitir, this::ask);
+            return;
+        }
+        File folder = Options.shared();
+        if (!folder.isDirectory()) folder.mkdirs();
+        if (Options.iso(this) == null) {
+            String other = Options.otherDisc();
+            String text = other == null ? getString(R.string.sem_iso, Options.FOLDER, folder.getPath())
+                    : getString(R.string.iso_errada, Options.FOLDER, other, BuildConfig.PROGRAMA);
+            show(text, R.string.tentar, this::check);
+            return;
+        }
+        startActivity(new Intent(this, GameActivity.class));
+        finish();
+    }
+
+    private void show(String text, int action, Runnable run) {
+        dialog = new AlertDialog.Builder(this).setTitle(R.string.app_name).setMessage(text).setCancelable(false)
+                .setPositiveButton(action, (d, w) -> {
+                    dialog = null;
+                    run.run();
+                })
+                .setNegativeButton(R.string.sair, (d, w) -> finish()).show();
+    }
+
+    private boolean allowed() {
+        if (Build.VERSION.SDK_INT >= 30) return Environment.isExternalStorageManager();
+        return checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void ask() {
+        if (Build.VERSION.SDK_INT < 30) {
+            if (asked && !shouldShowRequestPermissionRationale(Manifest.permission.WRITE_EXTERNAL_STORAGE))
+                startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName())));
+            else requestPermissions(new String[] {Manifest.permission.WRITE_EXTERNAL_STORAGE}, 1);  // a volta passa por onResume
+            asked = true;
+            return;
+        }
+        try {
+            startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:" + getPackageName())));
+        } catch (ActivityNotFoundException e) {
+            startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+        }
+    }
+}

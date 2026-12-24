@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -57,9 +58,69 @@ void default_env(const char *name, const char *value) {
     if (ps2::os::env(name).empty()) ps2::os::set_env(name, value);
 }
 
+std::mutex g_note_lock;
+std::string g_note;
+
+// calls a method of the game's activity with what `call` gives it
+template <typename F>
+void with_activity(const char *method, const char *signature, F call) {
+    auto *env = static_cast<JNIEnv *>(SDL_AndroidGetJNIEnv());
+    auto activity = static_cast<jobject>(SDL_AndroidGetActivity());
+    if (!env || !activity) return;
+    jclass type = env->GetObjectClass(activity);
+    if (const jmethodID id = env->GetMethodID(type, method, signature)) call(env, activity, id);
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+    }
+    env->DeleteLocalRef(type);
+    env->DeleteLocalRef(activity);
+}
+
+constexpr char kTouch[] = "controles_na_tela", kMeter[] = "medidor";  // Options.java
+
+bool choice(const char *name) {
+    bool on = true;
+    with_activity("choice", "(Ljava/lang/String;)Z", [&](JNIEnv *env, jobject activity, jmethodID id) {
+        jstring text = env->NewStringUTF(name);
+        on = env->CallBooleanMethod(activity, id, text);
+        env->DeleteLocalRef(text);
+    });
+    return on;
+}
+
+void choose(const char *name, bool on) {
+    with_activity("choose", "(Ljava/lang/String;Z)V", [&](JNIEnv *env, jobject activity, jmethodID id) {
+        jstring text = env->NewStringUTF(name);
+        env->CallVoidMethod(activity, id, text, static_cast<jboolean>(on));
+        env->DeleteLocalRef(text);
+    });
+}
+
 }  // namespace
 
 namespace android_host {
+
+bool touch_controls() { return choice(kTouch); }
+bool meter() { return choice(kMeter); }
+void set_touch_controls(bool on) { choose(kTouch, on); }
+void set_meter(bool on) { choose(kMeter, on); }
+
+void menu_shown(bool on) {
+    with_activity("menuShown", "(Z)V", [&](JNIEnv *env, jobject activity, jmethodID id) { env->CallVoidMethod(activity, id, static_cast<jboolean>(on)); });
+}
+
+void look_for_update(bool portuguese) {
+    with_activity("update", "(Z)V", [&](JNIEnv *env, jobject activity, jmethodID id) { env->CallVoidMethod(activity, id, static_cast<jboolean>(portuguese)); });
+}
+
+bool take_note(std::string &text) {
+    std::lock_guard<std::mutex> hold(g_note_lock);
+    if (g_note.empty()) return false;
+    text.swap(g_note);
+    g_note.clear();
+    return true;
+}
 
 void read_touch_pad(std::uint16_t &pressed, std::uint8_t &lx, std::uint8_t &ly, std::uint8_t &rx, std::uint8_t &ry) {
     const std::uint64_t now = g_touch.load(std::memory_order_relaxed);
@@ -74,14 +135,7 @@ void read_touch_pad(std::uint16_t &pressed, std::uint8_t &lx, std::uint8_t &ly, 
 }
 
 void finish_activity() {
-    auto *env = static_cast<JNIEnv *>(SDL_AndroidGetJNIEnv());
-    auto activity = static_cast<jobject>(SDL_AndroidGetActivity());
-    if (!env || !activity) return;
-    jclass type = env->GetObjectClass(activity);
-    if (const jmethodID finish = env->GetMethodID(type, "finish", "()V")) env->CallVoidMethod(activity, finish);
-    if (env->ExceptionCheck()) env->ExceptionClear();
-    env->DeleteLocalRef(type);
-    env->DeleteLocalRef(activity);
+    with_activity("finish", "()V", [](JNIEnv *env, jobject activity, jmethodID id) { env->CallVoidMethod(activity, id); });
     usleep(300 * 1000);  // the system takes the screen away first
 }
 
@@ -93,6 +147,16 @@ extern "C" JNIEXPORT void JNICALL Java_io_github_gotg_android_GameActivity_nativ
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_io_github_gotg_android_GameActivity_nativeMenuOpen(JNIEnv *, jclass) { return android_host::menu_is_open() ? JNI_TRUE : JNI_FALSE; }
+
+extern "C" JNIEXPORT void JNICALL Java_io_github_gotg_android_GameActivity_nativeNote(JNIEnv *env, jclass, jstring text) {
+    const char *utf = env->GetStringUTFChars(text, nullptr);
+    if (!utf) return;
+    {
+        std::lock_guard<std::mutex> hold(g_note_lock);
+        g_note = utf;
+    }
+    env->ReleaseStringUTFChars(text, utf);
+}
 
 extern "C" JNIEXPORT jstring JNICALL Java_io_github_gotg_android_GameActivity_nativePerfText(JNIEnv *env, jclass) { return env->NewStringUTF(perfmon::overlay().c_str()); }
 

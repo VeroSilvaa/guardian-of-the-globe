@@ -33,13 +33,15 @@ public class GameActivity extends SDLActivity {
     static native void nativePad(int buttons, int lx, int ly, int rx, int ry);
     static native boolean nativeMenuOpen();
     static native String nativePerfText();
+    static native void nativeNote(String text);
     static native void nativeDevice(int graphicsKb, int thermal, int batteryDecidegrees);
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private HandlerThread measureThread;
     private Handler measure;
     private TextView perf;
-    private boolean measuring;
+    private TouchPad pad;
+    private File iso;
 
     @Override
     protected String[] getLibraries() { return new String[] {"SDL2", "main"}; }
@@ -48,7 +50,7 @@ public class GameActivity extends SDLActivity {
     public void loadLibraries() {
         super.loadLibraries();
         // antes do codigo do jogo comecar: ele le as chaves uma unica vez
-        nativeSetenv("PS2_PERF", Options.prefs(this).getBoolean(Options.PERF, true) ? "1" : "0");
+        nativeSetenv("PS2_PERF", "1");  // medir custa quase nada; o menu do jogo mostra ou esconde o painel
         nativeSetenv("PS2_VU_RECORD", folder("vu1"));
         nativeSetenv("PS2_VU0_RECORD", folder("vu0"));
         nativeSetenv("TMPDIR", getCacheDir().getPath());
@@ -70,7 +72,7 @@ public class GameActivity extends SDLActivity {
     protected String[] getArguments() {
         ArrayList<String> args = new ArrayList<>();
         String saves = Options.saves(this).getPath();
-        String[] fixed = {"--disc", Options.iso(this).getPath(), "--fullscreen", "--memcard", saves + "/" + BuildConfig.JOGO + ".ps2",
+        String[] fixed = {"--disc", iso.getPath(), "--fullscreen", "--memcard", saves + "/" + BuildConfig.JOGO + ".ps2",
                 "--quick-dir", saves, "--game-dir", Options.found(this).getPath(), "--misses", Options.found(this).getPath() + "/misses.txt"};
         for (String a : fixed) args.add(a);
         String extra = getIntent().getStringExtra("args");
@@ -80,29 +82,58 @@ public class GameActivity extends SDLActivity {
 
     @Override
     protected void onCreate(Bundle state) {
+        iso = Options.iso(this);
+        if (iso == null) {  // aberto direto, sem passar pela conferencia
+            super.onCreate(state);
+            startActivity(new Intent(this, StartActivity.class));
+            finish();
+            return;
+        }
         super.onCreate(state);
         if (mBrokenLibraries || mLayout == null) return;
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         ViewGroup.LayoutParams full = new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-        if (Options.prefs(this).getBoolean(Options.TOUCH, true)) mLayout.addView(new TouchPad(this), full);
-        String env = getIntent().getStringExtra("env");
-        measuring = Options.prefs(this).getBoolean(Options.PERF, true) || (env != null && env.contains("PS2_PERF=1"));
-        if (measuring) {
-            perf = new TextView(this);
-            perf.setTypeface(Typeface.MONOSPACE);
-            perf.setTextSize(10);
-            perf.setTextColor(Color.WHITE);
-            perf.setBackgroundColor(0x90000000);
-            perf.setPadding(10, 4, 10, 4);
-            perf.setClickable(false);
-            mLayout.addView(perf, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        }
+        pad = new TouchPad(this);
+        mLayout.addView(pad, full);
+        perf = new TextView(this);
+        perf.setTypeface(Typeface.MONOSPACE);
+        perf.setTextSize(10);
+        perf.setTextColor(Color.WHITE);
+        perf.setBackgroundColor(0x90000000);
+        perf.setPadding(10, 4, 10, 4);
+        perf.setClickable(false);
+        mLayout.addView(perf, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        showChoices();
+    }
+
+    private void showChoices() {
+        pad.setPlaying(Options.prefs(this).getBoolean(Options.TOUCH, true));
+        perf.setVisibility(Options.prefs(this).getBoolean(Options.PERF, true) ? View.VISIBLE : View.GONE);
+    }
+
+    // --- chamados pelo menu do jogo (host/android_main.cpp), na thread do SDL ---
+
+    boolean choice(String name) { return Options.prefs(this).getBoolean(name, true); }
+
+    void choose(String name, boolean on) {
+        Options.prefs(this).edit().putBoolean(name, on).apply();
+        runOnUiThread(this::showChoices);
+    }
+
+    void menuShown(boolean on) { runOnUiThread(() -> pad.setVisibility(on ? View.GONE : View.VISIBLE)); }
+
+    void update(boolean portuguese) { runOnUiThread(() -> Updater.run(this, portuguese)); }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        Updater.answer(this, intent);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        if (!measuring || measureThread != null) return;
+        if (perf == null || measureThread != null) return;
         measureThread = new HandlerThread("medidor");
         measureThread.start();
         measure = new Handler(measureThread.getLooper());
@@ -149,7 +180,7 @@ public class GameActivity extends SDLActivity {
         }
     };
 
-    /** Voltar abre e fecha o menu rapido do jogo (F1): salvar, carregar, resolucao, sair. */
+    /** Voltar abre e fecha o menu "Mais Ajustes": salvar, carregar, resolucao, sair. */
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
         if (event.getKeyCode() == KeyEvent.KEYCODE_BACK && !fromGamepad(event)) {

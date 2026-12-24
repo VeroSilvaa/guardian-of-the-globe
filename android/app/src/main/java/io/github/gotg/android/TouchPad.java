@@ -37,6 +37,7 @@ final class TouchPad extends View {
             new Key(TRIANGLE, "\u25B3", 0xFF5FD39A, -0.26f, 0.50f, 0.075f), new Key(CROSS, "\u2715", 0xFF7FA8F0, -0.26f, 0.80f, 0.075f),
             new Key(SQUARE, "\u25A1", 0xFFE79AC8, -0.41f, 0.65f, 0.075f), new Key(CIRCLE, "\u25CB", 0xFFF07F7F, -0.11f, 0.65f, 0.075f),
             new Key(L1, "L1", Color.WHITE, 0.12f, 0.20f, 0.06f), new Key(L2, "L2", Color.WHITE, 0.28f, 0.20f, 0.06f),
+            // sem analogico direito: na fase ele so troca de alienigena (como L2 e R2), e R3 so transforma (como R1)
             new Key(R1, "R1", Color.WHITE, -0.12f, 0.20f, 0.06f), new Key(R2, "R2", Color.WHITE, -0.28f, 0.20f, 0.06f),
             new Key(SELECT, "SEL", Color.WHITE, 0.62f, 0.93f, 0.05f), new Key(START, "START", Color.WHITE, -0.62f, 0.93f, 0.05f),
             new Key(MENU, "MENU", Color.WHITE, -0.50f, 0.07f, 0.05f),
@@ -44,9 +45,20 @@ final class TouchPad extends View {
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private float stickX, stickY, stickRadius;
     private int stickPointer = -1, held;
+    private boolean playing = true;
     private float knobX, knobY;  // -1 a 1
 
     TouchPad(Context context) { super(context); }
+
+    /** false: so o botao MENU fica na tela, para quem joga com controle; sem ele nao haveria como trazer os outros de volta. */
+    void setPlaying(boolean on) {
+        playing = on;
+        stickPointer = -1;
+        knobX = knobY = 0;
+        held = 0;
+        GameActivity.nativePad(0, 0x80, 0x80, 0x80, 0x80);
+        invalidate();
+    }
 
     @Override
     protected void onSizeChanged(int w, int h, int oldW, int oldH) {
@@ -63,7 +75,9 @@ final class TouchPad extends View {
     @Override
     protected void onDraw(Canvas canvas) {
         paint.setTextAlign(Paint.Align.CENTER);
-        for (Key k : keys) circle(canvas, k.x, k.y, k.radius, k.color, (held & k.bit) != 0, k.label);
+        for (Key k : keys)
+            if (playing || k.bit == MENU) circle(canvas, k.x, k.y, k.radius, k.color, (held & k.bit) != 0, k.label);
+        if (!playing) return;
         circle(canvas, stickX, stickY, stickRadius, Color.WHITE, false, "");
         circle(canvas, stickX + knobX * stickRadius * 0.6f, stickY + knobY * stickRadius * 0.6f, stickRadius * 0.45f, Color.WHITE, stickPointer >= 0, "");
     }
@@ -88,6 +102,7 @@ final class TouchPad extends View {
     public boolean onTouchEvent(MotionEvent e) {
         int action = e.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN && GameActivity.nativeMenuOpen()) return false;  // o toque e do menu do jogo, que esta atras
+        if (!playing && action == MotionEvent.ACTION_DOWN && !onMenu(e.getX(), e.getY())) return false;
         int buttons = 0;
         boolean stickSeen = false;
         int lifted = action == MotionEvent.ACTION_POINTER_UP ? e.getActionIndex() : -1;
@@ -96,7 +111,7 @@ final class TouchPad extends View {
                 if (i == lifted) continue;
                 float x = e.getX(i), y = e.getY(i);
                 int id = e.getPointerId(i);
-                if (id == stickPointer || (stickPointer < 0 && distance(x, y, stickX, stickY) < stickRadius * 1.2f)) {
+                if (playing && (id == stickPointer || (stickPointer < 0 && distance(x, y, stickX, stickY) < stickRadius * 1.2f))) {
                     stickPointer = id;
                     stickSeen = true;
                     float dx = (x - stickX) / stickRadius, dy = (y - stickY) / stickRadius, length = (float) Math.hypot(dx, dy);
@@ -109,7 +124,7 @@ final class TouchPad extends View {
                     continue;
                 }
                 for (Key k : keys)
-                    if (distance(x, y, k.x, k.y) < k.radius * 1.25f) buttons |= k.bit;  // um dedo entre dois botoes aperta os dois
+                    if ((playing || k.bit == MENU) && distance(x, y, k.x, k.y) < k.radius * 1.25f) buttons |= k.bit;  // um dedo entre dois botoes aperta os dois
             }
         }
         if (!stickSeen) {
@@ -121,6 +136,11 @@ final class TouchPad extends View {
         GameActivity.nativePad(buttons & 0xFFFF, axis(knobX), axis(knobY), 0x80, 0x80);
         invalidate();
         return true;
+    }
+
+    private boolean onMenu(float x, float y) {
+        for (Key k : keys) if (k.bit == MENU) return distance(x, y, k.x, k.y) < k.radius * 1.25f;
+        return false;
     }
 
     private static float distance(float x, float y, float cx, float cy) { return (float) Math.hypot(x - cx, y - cy); }

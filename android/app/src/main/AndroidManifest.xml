@@ -7,12 +7,19 @@
     <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- a ISO e lida direto da pasta B10 do armazenamento, sem copia -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+    <!-- "Atualizar" no menu do jogo: instala um APK mais novo que estiver na pasta B10 -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
         android:allowBackup="false"
         android:appCategory="game"
         android:hardwareAccelerated="true"
-        android:icon="@drawable/icone"
+        android:icon="@mipmap/icone"
+        android:requestLegacyExternalStorage="true"
         android:label="@string/app_name"
         android:theme="@style/Tema">
 
@@ -20,8 +27,9 @@
         <profileable android:shell="true" />
 
         <activity
-            android:name=".LauncherActivity"
+            android:name=".StartActivity"
             android:exported="true"
+            android:theme="@style/Inicio"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -29,7 +37,7 @@
             </intent-filter>
         </activity>
 
-        <!-- Processo proprio: cada partida comeca do zero, e um travamento do jogo nao leva a tela inicial junto.
+        <!-- Processo proprio: cada partida comeca do zero, e um travamento do jogo nao afeta a proxima.
              exported: o gotg.sh abre o jogo direto pelo adb; so quem tem a permissao DUMP (o adb) consegue. -->
         <activity
             android:name=".GameActivity"
