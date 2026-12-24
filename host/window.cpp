@@ -2,6 +2,7 @@
 #include "big_stack_thread.hpp"
 #include "stick_map.hpp"
 
+#include "ps2/coop3.hpp"
 #include "ps2/game_menu.hpp"
 #include "ps2/system.hpp"
 
@@ -229,7 +230,8 @@ SDL_Texture *g_texture = nullptr;
 SDL_AudioDeviceID g_audio = 0;
 ps2sound::SoundPipe *g_pipe = nullptr;  // the game's sound: pushed by the emulation thread, played (and stretched) by the device thread, host/stretch.hpp
 // the keyboard drives the first controller port along with the first game controller, a second one is player 2
-SDL_GameController *g_pads[2] = {};
+SDL_GameController *g_pads[3] = {};  // the third one only with three players (ps2/coop3.hpp)
+int pad_ports() { return ps2::coop3::on() ? 3 : 2; }
 // PS2_PAD_LOG=1 prints every change of what the two controller ports send to the game, and every rumble request
 bool g_pad_log = false;
 std::uint32_t g_tex_w = 0, g_tex_h = 0;
@@ -287,8 +289,13 @@ quickmenu::Menu g_menu(true);
 #else
 quickmenu::Menu g_menu(false);
 #endif
-bool g_portuguese = false;  // the language of the quick menu (keys.ini: language = english / portuguese, else the system's)
+bool g_portuguese = false;  // the language of the menus: this one and the game's own (keys.ini: language = english / portuguese, else the system's)
 const char *say(const char *english, const char *portuguese) { return g_portuguese ? portuguese : english; }
+void language_changed() {
+    ps2::game_menu::set_portuguese(g_portuguese);
+    perfmon::set_portuguese(g_portuguese);
+}
+bool g_menu_cover = false;  // opened from one of the game's menus outside the levels: its background goes behind the panel
 std::atomic<bool> g_menu_hold{false};
 // Android: the app is in the background. The emulation waits at the end of its frame as it does for the menu, and the window thread
 // sleeps inside SDL until the app comes back.
@@ -299,8 +306,8 @@ quickmenu::Picture g_menu_picture;
 SDL_Texture *g_menu_texture = nullptr;  // the panel for the SDL renderer (PS2_SDL_RENDERER=1)
 int g_menu_texture_w = 0, g_menu_texture_h = 0;
 Uint32 g_menu_opened_ticks = 0;
-bool g_block_input[2] = {};
-int g_stick_step[2] = {};  // the left stick moving the highlight: -1 up, 1 down, 0 near the middle
+bool g_block_input[3] = {};
+int g_stick_step[3] = {};  // the left stick moving the highlight: -1 up, 1 down, 0 near the middle
 // The inner resolution (PS2_SCALE): the one of this run, and the one keys.ini holds for the next start (the menu changes that one).
 int g_scale_now = 1, g_scale_next = 1;
 bool g_scale_locked = false;  // PS2_SCALE was set before the start: keys.ini does not count
@@ -410,9 +417,9 @@ void stick(SDL_GameController *pad, SDL_GameControllerAxis ax, SDL_GameControlle
 }
 
 void rumble(int port) {
-    static double last_strong[2] = {};
-    static bool last_weak[2] = {};
-    static Uint32 sent[2] = {};
+    static double last_strong[3] = {};
+    static bool last_weak[3] = {};
+    static Uint32 sent[3] = {};
     SDL_GameController *pad = g_pads[port];
     if (!pad) return;
     const std::uint16_t motors = ps2::pad_rumble(port);
@@ -449,18 +456,27 @@ void open_pad(int device) {
     const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(device);
     for (SDL_GameController *pad : g_pads)
         if (pad && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad)) == id) return;
-    for (int port = 0; port < 2; ++port)
+    for (int port = 0; port < pad_ports(); ++port)
         if (!g_pads[port]) {
             g_pads[port] = SDL_GameControllerOpen(device);
+#ifdef __ANDROID__
+            // SDL also takes keyboards and fingerprint readers with arrow keys for controllers there; one of them must not hold port 1
+            if (g_pads[port] && SDL_JoystickNumAxes(SDL_GameControllerGetJoystick(g_pads[port])) < 2) {
+                std::fprintf(stderr, "[pad] %s is not used: it has no stick\n", or_unknown(SDL_GameControllerName(g_pads[port])));
+                SDL_GameControllerClose(g_pads[port]);
+                g_pads[port] = nullptr;
+                return;
+            }
+#endif
             if (g_pads[port]) std::fprintf(stderr, "[pad] %s (%s) in port %d\n", or_unknown(SDL_GameControllerName(g_pads[port])), pad_kind(g_pads[port]), port + 1);
             else std::fprintf(stderr, "[pad] cannot open controller %d: %s\n", device, SDL_GetError());
             return;
         }
-    std::fprintf(stderr, "[pad] %s is not used: both ports have a controller\n", or_unknown(SDL_GameControllerNameForIndex(device)));
+    std::fprintf(stderr, "[pad] %s is not used: every port has a controller\n", or_unknown(SDL_GameControllerNameForIndex(device)));
 }
 
 void close_pad(SDL_JoystickID id) {
-    for (int port = 0; port < 2; ++port) {
+    for (int port = 0; port < pad_ports(); ++port) {
         SDL_GameController *&pad = g_pads[port];
         if (!pad || SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad)) != id) continue;
         std::fprintf(stderr, "[pad] %s unplugged from port %d\n", or_unknown(SDL_GameControllerName(pad)), port + 1);
@@ -686,6 +702,8 @@ void load_keys() {
         g_portuguese = system->language && std::strcmp(system->language, "pt") == 0;
         SDL_free(system);
     }
+    language_changed();
+    if (config.full_screen >= 0) ps2::set_fill_screen(config.full_screen == 1);
     ps2::set_video_options(g_look == 1 ? 29u : 0u);
     remember_keys_time();
     std::fprintf(stderr, "[keys] %s: %s%zu problem%s; mouse stick %s\n", g_keys_path.c_str(), have ? "read, " : "defaults, ", problems.size(),
@@ -933,7 +951,7 @@ void read_keyboard(std::uint16_t &pressed, std::uint8_t &lx, std::uint8_t &ly, s
 }
 
 void poll_port(int port) {
-    static bool plugged[2] = {};
+    static bool plugged[3] = {};
     SDL_GameController *pad = g_pads[port];
     if (port > 0 && plugged[port] != (pad != nullptr)) {
         plugged[port] = pad != nullptr;
@@ -952,8 +970,8 @@ void poll_port(int port) {
         // Select, then Start opens the quick menu, and the game must get neither. So the game gets this Select late: once it has been
         // held for 300 ms without Start, or as a short press when it is let go without Start. (Start first and then Select would
         // already have reached the game: the way is Select first.) A Select of the keyboard (Tab) is not held back.
-        static Uint32 select_since[2] = {}, select_tap_until[2] = {};
-        static bool select_combo[2] = {};
+        static Uint32 select_since[3] = {}, select_tap_until[3] = {};
+        static bool select_combo[3] = {};
         const bool sel = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_BACK), st = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_START);
         const Uint32 now = SDL_GetTicks();
         bool select_to_game = false;
@@ -988,7 +1006,7 @@ void poll_port(int port) {
     } else {
         rumble(port);  // while the game waits its rumble is not sent again, so it stops after 200 ms
     }
-    static std::uint64_t last[2] = {~0ull, ~0ull};
+    static std::uint64_t last[3] = {~0ull, ~0ull, ~0ull};
     const std::uint64_t state = pressed | (static_cast<std::uint64_t>(rx) << 16) | (static_cast<std::uint64_t>(ry) << 24) | (static_cast<std::uint64_t>(lx) << 32) |
                                 (static_cast<std::uint64_t>(ly) << 40) | (static_cast<std::uint64_t>(l2) << 48) | (static_cast<std::uint64_t>(r2) << 56);
     if (state == last[port]) return;
@@ -1082,9 +1100,12 @@ void menu_paint(bool show_again = true) {
         g_scale_now = g_scale_next = static_cast<int>(ps2::video_scale());
         quickmenu::Values v;
         v.portuguese = g_portuguese;
+        v.fill = ps2::fill_screen();
+        v.cover = g_menu_cover;
         v.look = g_look;
         v.scale = g_scale_next;
         v.sharp = g_sharp_next;
+        v.pictures = ps2::picture_limit();
 #ifdef __ANDROID__
         v.touch = android_host::touch_controls();
         v.meter = android_host::meter();
@@ -1143,13 +1164,14 @@ void menu_show_again() {
     SDL_RenderPresent(g_renderer);
 }
 
-void open_menu(const char *why) {
+void open_menu(const char *why, bool lan = false) {
     if (g_menu.is_open()) return;
     reload_keys_if_changed();
     g_note_text.clear();
     g_key_note.clear();
     gameart::look();
-    g_menu.open();
+    g_menu_cover = ps2::game_menu::in_front_end();
+    g_menu.open(lan);
     g_menu_hold.store(true, std::memory_order_release);
 #ifdef __ANDROID__
     android_host::menu_shown(true);
@@ -1165,7 +1187,9 @@ void open_menu(const char *why) {
     menu_paint();
 }
 
-void close_menu(const char *why) {
+std::string g_close_why;
+
+void finish_closing(const char *why) {
     if (!g_menu.is_open()) return;
     g_menu.close();
     g_block_input[0] = g_block_input[1] = true;
@@ -1177,6 +1201,14 @@ void close_menu(const char *why) {
 #ifdef __ANDROID__
     android_host::menu_shown(false);
 #endif
+}
+
+// the panel goes away as it came; the game goes on when it is gone (finish_closing, from pump_events)
+void close_menu(const char *why) {
+    if (!g_menu.is_open() || g_menu.closed()) return;
+    g_close_why = why;
+    g_menu.start_closing();
+    menu_paint();
 }
 
 void close_menu_if_open(const char *why) { close_menu(why); }
@@ -1228,6 +1260,13 @@ bool capture_event(const SDL_Event &e) {
     }
 }
 
+void switch_language() {
+    g_portuguese = !g_portuguese;
+    language_changed();
+    g_keys.language = g_portuguese ? 1 : 0;
+    rewrite_keys_file([](const std::string &t) { return keymap::with_language(t, g_portuguese); }, "language");
+}
+
 // what an entry does; step is -1 or 1 for left and right (Enter and a click go forward)
 void menu_command(quickmenu::Command c, int step) {
     using quickmenu::Command;
@@ -1246,10 +1285,15 @@ void menu_command(quickmenu::Command c, int step) {
         ps2::quick_request(ps2::QuickKey::load);
         return;
     case Command::language:
-        g_portuguese = !g_portuguese;
-        g_keys.language = g_portuguese ? 1 : 0;
-        rewrite_keys_file([](const std::string &t) { return keymap::with_language(t, g_portuguese); }, "language");
+        switch_language();
         break;
+    case Command::fill:
+        ps2::set_fill_screen(!ps2::fill_screen());
+        g_tex_w = 0;  // (the SDL renderer sets the shape together with its texture)
+        g_keys.full_screen = ps2::fill_screen() ? 1 : 0;
+        rewrite_keys_file([](const std::string &t) { return keymap::with_full_screen(t, ps2::fill_screen()); }, "full screen");
+        break;
+    case Command::lan_leave: close_menu("Back"); return;
     case Command::look:
         if (g_scale_next >= 3) g_key_note = say("Only at 1x or 2x resolution", "S\u00f3 na resolu\u00e7\u00e3o 1x ou 2x");
         else cycle_look(step);
@@ -1262,6 +1306,16 @@ void menu_command(quickmenu::Command c, int step) {
         set_notice("Resolution " + std::to_string(g_scale_next) + "x" + (g_scale_locked ? " (PS2_SCALE still sets the next start)" : ""));
         std::fprintf(stderr, "[menu] resolution switched live to %dx\n", g_scale_next);
         break;
+    case Command::pictures: {
+        static constexpr int kLimits[] = {30, 60, 0};
+        int at = ps2::picture_limit() == 30 ? 0 : ps2::picture_limit() == 60 ? 1 : 2;
+        at = (at + step + 3) % 3;
+        ps2::set_picture_limit(kLimits[at]);
+        g_keys.pictures = kLimits[at];
+        rewrite_keys_file([](const std::string &t) { return keymap::with_pictures(t, ps2::picture_limit()); }, "picture limit");
+        std::fprintf(stderr, "[menu] picture limit %s\n", kLimits[at] ? std::to_string(kLimits[at]).c_str() : "auto");
+        break;
+    }
     case Command::sharp_2d:
         if (g_sharp_locked) {
             g_key_note = "PS2_SHARP_2D";
@@ -1298,7 +1352,7 @@ void menu_command(quickmenu::Command c, int step) {
         std::fprintf(stderr, "[menu] Quit the game: the memory card is written, the game ends\n");
         ps2::flush_memory_card();  // right away, as when the window is closed
         ps2::halt("quit from the quick menu");
-        close_menu("Quit the game");  // a game that waits for the menu must go on to see the halt
+        finish_closing("Quit the game");  // a game that waits for the menu must go on to see the halt
         return;
     }
     menu_paint();
@@ -1363,6 +1417,13 @@ bool menu_event(const SDL_Event &e) {
             }
         }
         return false;
+    }
+    if (g_menu.moving()) {  // on its way in or out: nothing is chosen
+        switch (e.type) {
+        case SDL_KEYDOWN: case SDL_KEYUP: case SDL_CONTROLLERBUTTONDOWN: case SDL_CONTROLLERBUTTONUP: case SDL_CONTROLLERAXISMOTION:
+        case SDL_MOUSEMOTION: case SDL_MOUSEBUTTONDOWN: case SDL_MOUSEBUTTONUP: case SDL_MOUSEWHEEL: return true;
+        default: return false;
+        }
     }
     const auto side = [](int step) { menu_command(g_menu.side(), step); };
     const auto move = [](int step) {
@@ -1516,7 +1577,7 @@ void poll() {
         if (e.type == SDL_QUIT) {
             ps2::flush_memory_card();  // right away: a save made a moment ago must not wait for the emulation to wind down
             ps2::halt("window closed");
-            close_menu("the window was closed");  // a game that waits for the menu must go on to see the halt
+            finish_closing("the window was closed");  // a game that waits for the menu must go on to see the halt
         }
 #ifdef __ANDROID__
         // The system takes the drawing surface away when the app leaves the screen: the swap chain goes first (SDL holds the Java side
@@ -1581,8 +1642,19 @@ void poll() {
     const auto after_events = ps2::hitch::on() ? ps2::hitch::Clock::now() : ps2::hitch::Clock::time_point{};
     poll_port(0);
     poll_port(1);
+    if (ps2::coop3::on()) poll_port(2);
     show_notice();
-    if (ps2::game_menu::take_open_request()) open_menu("More Settings in the game's menu");
+    if (const auto entry = ps2::game_menu::take_open_request(); entry != ps2::game_menu::Entry::none) {
+        const bool lan = entry == ps2::game_menu::Entry::lan;
+        if (entry == ps2::game_menu::Entry::language) switch_language();
+        else open_menu(lan ? "LAN in the game's menu" : "More Settings in the game's menu", lan);
+    }
+    if (static bool moved = false; g_menu.closed()) {
+        finish_closing(g_close_why.c_str());
+    } else if (const bool moving = g_menu.moving(); moving || moved) {
+        menu_paint();  // (once more after the last step, with the text)
+        moved = moving;
+    }
     if (static bool looked = false; !looked && ps2::game_menu::art_ready()) {  // the main menu's pictures are gone in a level: keep them now
         looked = true;
         gameart::look();
@@ -1602,7 +1674,8 @@ void show_pixels(const std::uint32_t *rgba, std::uint32_t w, std::uint32_t h) {
     if (w != g_tex_w || h != g_tex_h) {
         if (g_texture) SDL_DestroyTexture(g_texture);
         g_texture = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, static_cast<int>(w), static_cast<int>(h));
-        SDL_RenderSetLogicalSize(g_renderer, static_cast<int>(w), static_cast<int>(w) * (ps2::g_options.widescreen ? 9 : 3) / (ps2::g_options.widescreen ? 16 : 4));
+        if (ps2::fill_screen()) SDL_RenderSetLogicalSize(g_renderer, 0, 0);
+        else SDL_RenderSetLogicalSize(g_renderer, static_cast<int>(w), static_cast<int>(w) * (ps2::g_options.widescreen ? 9 : 3) / (ps2::g_options.widescreen ? 16 : 4));
         g_tex_w = w;
         g_tex_h = h;
     }
@@ -1653,7 +1726,13 @@ bool audio_paced() {
     return on;
 }
 
+#ifdef __ANDROID__
+// A phone drops a frame now and then (its scheduler, a new draw program): with some 60 ms waiting, one frame of 40 ms at a steady 60 fps made the stretcher play a fifth of a second
+// slower, which is heard as a hitch. Twice the sound waits there.
+constexpr double kSteerMs = 125.0;
+#else
 constexpr double kSteerMs = 90.0;  // the sound the clock-paced game keeps waiting for the device: enough that a device taking large blocks does not dip it under the stretcher's gap guard (~45 ms with a 20 ms frame), which would stretch the sound for no reason
+#endif
 
 // Waits until the performance counter reaches `target`: sleeps while more than 2 ms are left, then spins, for a frame edge within
 // a few microseconds (SDL_Delay alone wakes up to a millisecond late, which is the unevenness this is meant to remove).
@@ -1678,8 +1757,14 @@ void pace() {
         const double steer = std::clamp((g_pipe->queued_ms() - kSteerMs) / kSteerMs * 0.02, -0.01, 0.01);
         const auto period = static_cast<std::uint64_t>(frequency / (ps2::g_options.pal ? 50.0 : 60.0) * (1.0 + steer));
         const std::uint64_t now = SDL_GetPerformanceCounter();
+        // A frame more than two behind starts the clock anew below, but the game still lost that time: the lateness fades over some frames instead of being forgotten.
+        const float late = g_last && now > g_last + period ? static_cast<float>(static_cast<double>(now - g_last - period) * 1000.0 / frequency) : 0.0f;
+        static float before = 0.0f;
+        ps2::set_behind(std::max(late, std::min(ps2::behind(), 60.0f) * 0.8f), std::max(std::min(late, before), std::min(ps2::behind_two(), 60.0f) * 0.8f));
+        before = late;
         // more than two frames behind (a load, a hold): start counting again from now rather than rushing to catch up
-        if (g_last && now < g_last + 2 * period) {
+        // (when pictures may be left out, the light frames after a heavy picture make up for it: up to five)
+        if (g_last && now < g_last + (ps2::picture_limit() == 60 ? 2 : 5) * period) {
             g_last += period;
             wait_until(g_last);
         } else {
@@ -1759,7 +1844,8 @@ void show_speed() {
     static double cpu_start = 0.0, gpu_start = 0.0;
     const std::uint64_t now = SDL_GetPerformanceCounter();
     const int cur_scale = static_cast<int>(ps2::video_scale());
-    if (cur_scale != g_scale_now) {
+    static const bool test_change = !ps2::os::env("PS2_SCALE_AT").empty();  // a test changes it (gpu.cpp): not the player's choice, not kept
+    if (cur_scale != g_scale_now && !test_change) {
         g_scale_now = g_scale_next = g_keys.scale = cur_scale;
         rewrite_keys_file([cur_scale](const std::string &t) { return keymap::with_scale(t, cur_scale); }, "resolution");
     }
@@ -2105,6 +2191,15 @@ bool open_window(bool fullscreen) {
         ps2::os::set_env("PS2_SCALE", std::to_string(g_keys.scale));
         std::fprintf(stderr, "[video] resolution %dx from %s (scale = %d)\n", g_keys.scale, g_keys_path.c_str(), g_keys.scale);
     }
+    // the pictures drawn a second: PS2_PICTURES (system.cpp), else the 'pictures' line of keys.ini, else all 60 (Android: auto)
+    // (the variable is read again: on Android the app sets it after the program's own start)
+    const std::string pictures = ps2::os::env("PS2_PICTURES");
+    if (pictures == "30" || pictures == "60" || pictures == "auto") ps2::set_picture_limit(std::atoi(pictures.c_str()));
+    else if (g_keys.pictures >= 0) ps2::set_picture_limit(g_keys.pictures);
+#ifdef __ANDROID__
+    else ps2::set_picture_limit(0);  // a phone's chip does not hold every scene at 2x: leaving a picture out keeps the game's speed and its sound
+#endif
+    std::fprintf(stderr, "[video] pictures a second: %s\n", ps2::picture_limit() ? std::to_string(ps2::picture_limit()).c_str() : "auto");
     // The picture pace (ps2/pace.hpp): the 'pace' line of keys.ini, unless PS2_PACE is set. The runtime reads it at boot, after this.
     if (!g_keys.pace.empty() && ps2::os::env("PS2_PACE").empty()) {
         ps2::os::set_env("PS2_PACE", g_keys.pace);
@@ -2167,6 +2262,9 @@ bool open_window(bool fullscreen) {
     static ps2sound::PipeConfig config;
     const std::string stretch = ps2::os::env("PS2_AUDIO_STRETCH"), stretch_max = ps2::os::env("PS2_AUDIO_STRETCH_MAX");
     config.stretch = stretch != "0";
+#ifdef __ANDROID__
+    config.restart_ms = 110.0, config.target_ms = 100.0, config.pace_ms = 130.0, config.pace_stretch_ms = 160.0;  // (see kSteerMs)
+#endif
     if (const double limit = std::atof(stretch_max.c_str()); limit >= 1.5 && limit <= 20.0) config.max_ratio = limit;
     static ps2sound::SoundPipe pipe(config);
     g_pipe = &pipe;
@@ -2332,7 +2430,10 @@ int run_window(const std::function<int()> &emulate) {
         ps2::post_present();
         const auto t1 = WaitLog::Clock::now();
         pace();
-        if (perfmon::on()) perfmon::emulation_frame(std::chrono::duration<double, std::milli>(t1 - t0).count(), WaitLog::ms(t1), queued_ms());
+        if (perfmon::on()) {
+            const ps2sound::PipeStats sound = g_pipe ? g_pipe->stats() : ps2sound::PipeStats();
+            perfmon::emulation_frame(std::chrono::duration<double, std::milli>(t1 - t0).count(), WaitLog::ms(t1), queued_ms(), static_cast<double>(sound.stretched) / 48.0, static_cast<double>(sound.silence) / 48.0);
+        }
         hold_for_menu();
         if (ps2::hitch::on()) {  // PS2_HITCH_LOG=<ms>: a frame of the emulation thread that took long, and what it waited for (docs/hitches.md)
             static auto last = WaitLog::Clock::now();

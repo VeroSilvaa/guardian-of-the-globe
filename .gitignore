@@ -1,4 +1,6 @@
 /games/
+# The folder the player puts the ISO in (docs/FORK-WINDOWS.md)
+/game/
 *.iso
 *.chd
 *.cso
@@ -98,3 +100,7 @@ settings.json
 /third_party/SDL2-src/
 /third_party/wgpu-native-android/
 /downloads/
+
+# fork Windows: o QR do Pix vai no README; o registro do Compilar.cmd nao
+!/docs/pix-qrcode.png
+/compilar.log

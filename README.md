@@ -47,3 +47,16 @@ In the game: F1 quick menu, F5 quick save, F8 quick load, F11 full screen.
 - **Texture overrides (developer feature):** the runner can load replacement textures from a folder (PS2_TEX_OVERRIDES) and can record the game's textures (PS2_TEX_DUMP). Both are off by default, and no textures are included in this project.
 
 Bring your own game: this project contains no game files. It is unofficial and not affiliated with the owners of Ben 10.
+## Apoie o projeto
+
+Se este projeto te ajudou, considere fazer uma doação via **Pix** (qualquer valor):
+
+<img src="docs/pix-qrcode.png" alt="QR Code Pix para doação" width="220">
+
+**Pix copia e cola:**
+
+```
+00020126580014BR.GOV.BCB.PIX01362c7f2bbb-2b6b-4b41-8b5c-b47a222531d65204000053039865802BR5915VERIDIANO SILVA6008REDENCAO62070503***6304DD08
+```
+
+Chave aleatória: `2c7f2bbb-2b6b-4b41-8b5c-b47a222531d6` (Veridiano Silva)

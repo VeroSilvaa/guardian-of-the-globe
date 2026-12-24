@@ -29,6 +29,7 @@ Do disco ao aplicativo
 
 Depuração
   rodar [opções]        abre o jogo e mostra o registro; aceita PS2_X=valor e --opção
+  controle              leva o controle ligado no PC para o emulador (deixe aberto enquanto joga)
   registro              só mostra o registro (logcat)
   depurar               abre o lldb ligado ao jogo que está rodando
   travou                traduz a última queda para nomes de função
@@ -193,7 +194,7 @@ compilar() {
   # Android 9 (Android-x86 9, por exemplo) também serve; o 10 em diante roda um pouco mais rápido
   if real=$(adb_ shell getprop ro.build.version.sdk 2> /dev/null | tr -d '\r') && [ "$real" = 28 ]; then api=28; fi
   passo "Compilando $JOGO para $abi (Android API $api ou mais novo)"
-  (cd "$ROOT/android" && ./gradlew assembleDebug -Pjogo="$JOGO" -Pabi="$abi" -PminApi="$api" -Ppassoapasso="${PASSOAPASSO:-OFF}")
+  (cd "$ROOT/android" && ./gradlew assembleDebug -Pjogo="$JOGO" -Pabi="$abi" -PminApi="$api" -Ppassoapasso="${PASSOAPASSO:-OFF}" -Ptestes="${TESTES:-false}")
   mkdir -p "$ROOT/build/apk"
   cp "$ROOT/android/app/build/outputs/apk/debug/app-debug.apk" "$ROOT/build/apk/gotg-$JOGO-$abi.apk"
   echo "$ROOT/build/apk/gotg-$JOGO-$abi.apk" > "$ROOT/build/apk/ultimo"
@@ -233,6 +234,11 @@ abrir() {
   adb_ shell am force-stop "$PKG"
   adb_ logcat -c || true
   adb_ shell "am start -n $PKG/.GameActivity ${env:+--es env '$env'} ${args:+--es args '$args'}"
+}
+controle() {
+  aparelho
+  local cmd=("$ADB"); [ -z "${APARELHO:-}" ] || cmd+=(-s "$APARELHO")
+  exec python3 -I "$ROOT/scripts/android/controle.py" "${cmd[@]}"
 }
 rodar() { aparelho; abrir "$@"; registro; }
 
@@ -373,7 +379,7 @@ situacao() {
 
 comando="${1:-ajuda}"; [ $# -eq 0 ] || shift
 case "$comando" in
-  preparar|situacao|igualdade|emulador|traduzir|compilar|instalar|registro|rodar|depurar|travou|sincronizar|desempenho|perfil|memoria|demo|ajuda) "$comando" "$@" ;;
+  preparar|situacao|igualdade|emulador|traduzir|compilar|instalar|registro|controle|rodar|depurar|travou|sincronizar|desempenho|perfil|memoria|demo|ajuda) "$comando" "$@" ;;
   jogar-linux) jogar_linux "$@" ;;
   iso) enviar_iso "$@" ;;
   sem-limite) rodar PS2_NO_LIMIT=1 PS2_PERF=1 "$@" ;;

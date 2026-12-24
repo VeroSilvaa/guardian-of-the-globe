@@ -1,7 +1,9 @@
 #include "perfmon.hpp"
 
+#include "ps2/game_menu.hpp"
 #include "ps2/os.hpp"
 #include "ps2/system.hpp"
+#include "ps2/video.hpp"
 
 #ifndef __linux__
 
@@ -9,9 +11,10 @@ namespace perfmon {
 void start(const std::string &) {}
 void stop() {}
 bool on() { return false; }
-void emulation_frame(double, double, double) {}
+void emulation_frame(double, double, double, double, double) {}
 void device(int, int, int) {}
 std::string overlay() { return {}; }
+void set_portuguese(bool) {}
 }
 
 #else
@@ -46,8 +49,10 @@ std::mutex g_mutex;  // the frames of the current second, the text and the stop 
 std::condition_variable g_wake;
 bool g_stop = false;
 std::vector<Frame> g_frames;
-double g_sound_ms = 0;
+double g_sound_ms = 0, g_sound_least = 1e9, g_stretched_ms = 0, g_silent_ms = 0;  // waiting now, the least since the last report; totals since the start
 std::string g_text;
+ps2::game_menu::Place g_place;
+std::string g_recording;  // both of the newest frame
 std::thread g_thread;
 std::FILE *g_file = nullptr;
 std::atomic<int> g_graphics_kb{-1}, g_thermal{-1}, g_battery{-1};
@@ -151,9 +156,94 @@ const char *bottleneck(double speed, const double (&load)[kRoles], double gpu, b
         static const char *const kNames[] = {"CPU-emulacao", "CPU-vu", "CPU-video", "CPU-envio-gpu", "CPU-tiles"};
         return kNames[busiest];
     }
-    if (window_wait > period * 0.3) return gpu_known ? "video" : "GPU-provavel";
+    if (window_wait > period * 0.3) return !gpu_known ? "GPU-provavel" : gpu >= 60.0 ? "GPU" : "video";  // waiting for a chip that is busy most of the second
     return "misto";
 }
+
+std::atomic<bool> g_portuguese{false};
+
+const char *in_english(const char *held) {  // the log and the CSV file keep the Portuguese words: scripts/android/relatorio_desempenho.py reads them
+    static constexpr const char *kWords[][2] = {{"nenhum", "none"}, {"parado", "paused"}, {"misto", "mixed"}, {"GPU-provavel", "GPU, likely"}, {"CPU-emulacao", "CPU-emulation"}, {"CPU-envio-gpu", "CPU-submit"}};
+    for (const auto &w : kWords)
+        if (std::strcmp(held, w[0]) == 0) return w[1];
+    return held;
+}
+
+// The list of the places where something held the game back: one line each in gargalos.txt, written as soon as it begins and brought up to date every second (Android ends the
+// program without a word). The seconds themselves are in the perf_*.csv the line names, and the recording with the frame number is the way back to the place (--replay).
+struct SlowPlace {
+    static constexpr std::size_t kWidth = 330;
+    static constexpr int kApart = 3;  // seconds without trouble that end one
+    static constexpr int kSettle = 4;  // seconds after a quick load (a new recording) that say nothing about the place
+    static constexpr int kKeep = 3;    // seconds of trouble that make the recording worth keeping
+    std::string list, csv;
+    bool open = false;
+    std::string running;  // the recording of the last second
+    int settled = 0;
+    int quiet = 0, seconds = 0, players = 0;
+    long at = 0;
+    std::string when, level, recording;
+    std::uint64_t first = 0, last = 0;
+    double least_fps = 0, sum_fps = 0, sum_pictures = 0, sum_gpu = 0, most_emulation = 0;
+    int hottest = -1;
+    std::map<std::string, int> reasons;
+
+    void second(const char *held, const ps2::game_menu::Place &place, const std::string &rec, double fps, double pictures, double gpu, double emulation, int thermal) {
+        const bool trouble = std::strcmp(held, "nenhum") != 0 && std::strcmp(held, "parado") != 0;
+        if (open && (level != place.level || recording != rec)) open = false;
+        if (running != rec) running = rec, settled = 0;
+        if (++settled <= kSettle) return;
+        if (!trouble) {
+            if (open && ++quiet >= kApart) open = false;
+            return;
+        }
+        if (!open) {
+            const std::string now = running;
+            const int since = settled;
+            *this = SlowPlace{list, csv};
+            open = true, running = now, settled = since;
+            const std::time_t t = std::time(nullptr);
+            std::tm local{};
+            localtime_r(&t, &local);
+            char text[32];
+            std::strftime(text, sizeof text, "%Y-%m-%d %H:%M:%S", &local);
+            when = text, level = place.level, recording = rec;
+            first = ps2::frames_run() - std::min<std::uint64_t>(ps2::frames_run(), static_cast<std::uint64_t>(fps));
+            least_fps = fps;
+            std::error_code error;
+            const auto size = std::filesystem::file_size(ps2::os::path(list), error);
+            at = error ? 0 : static_cast<long>(size);
+            if (at == 0) at = write(0, "Lugares em que o jogo foi segurado por alguma coisa. Tudo o que o jogo fez neles esta na planilha e na gravacao de cada linha.");
+        }
+        quiet = 0;
+        if (++seconds == kKeep) ps2::keep_recording();
+        ++reasons[held];
+        players = std::max(players, place.players);
+        last = ps2::frames_run();
+        least_fps = std::min(least_fps, fps), sum_fps += fps, sum_pictures += pictures, sum_gpu += gpu;
+        most_emulation = std::max(most_emulation, emulation), hottest = std::max(hottest, thermal);
+        std::string why;
+        for (const auto &[name, count] : reasons) why += (why.empty() ? "" : "+") + name + (reasons.size() > 1 ? "(" + std::to_string(count) + "s)" : "");
+        char line[kWidth];
+        std::snprintf(line, sizeof line, "%s | %s | %s | %d s | gargalo %s | fps %.0f (min %.0f) | imagens %.0f/s | GPU %.0f%% | emulacao ate %.0f%% | %ux | calor %d | quadros %llu a %llu | %s | %s",
+                      when.c_str(), level.empty() ? "menu ou mapa" : level.c_str(), players == 0 ? "sem jogador" : (std::to_string(players) + (players == 1 ? " jogador" : " jogadores")).c_str(), seconds,
+                      why.c_str(), sum_fps / seconds, least_fps, sum_pictures / seconds, sum_gpu / seconds, most_emulation, ps2::video_scale(), hottest, static_cast<unsigned long long>(first),
+                      static_cast<unsigned long long>(last), csv.c_str(), recording.empty() ? "sem gravacao" : recording.c_str());
+        write(at, line);
+    }
+    long write(long where, const std::string &text) const {  // a line of a fixed width, so it can be written again
+        std::FILE *f = ps2::os::open(list, where ? "r+b" : "wb");
+        if (!f) return 0;
+        std::string line = text.substr(0, kWidth - 1);
+        line.resize(kWidth - 1, ' ');
+        line += '\n';
+        std::fseek(f, where, SEEK_SET);
+        std::fwrite(line.data(), 1, line.size(), f);
+        std::fclose(f);
+        return where + static_cast<long>(kWidth);
+    }
+};
+SlowPlace g_slow;
 
 void run() {
     pthread_setname_np(pthread_self(), "ps2 perf");
@@ -164,14 +254,22 @@ void run() {
     double gpu_before = ps2::gpu_busy_ms();
     std::uint64_t shapes_before = ps2::primitives_drawn(), interpreted_before = ps2::vu1_interpreted_calls();
     Memory memory;
+    double stretched_before = 0, silent_before = 0;
+    std::uint64_t pictures_before = ps2::pictures_drawn();
     for (unsigned second = 0;; ++second) {
         std::vector<Frame> frames;
-        double sound = 0;
+        double sound = 0, sound_least = 0, stretched = 0, silent = 0;
+        ps2::game_menu::Place place;
+        std::string recording;
         {
             std::unique_lock<std::mutex> lock(g_mutex);
             if (g_wake.wait_for(lock, std::chrono::seconds(1), [] { return g_stop; })) return;
             frames.swap(g_frames);
-            sound = g_sound_ms;
+            place = g_place, recording = g_recording;
+            sound = g_sound_ms, sound_least = frames.empty() ? sound : g_sound_least;
+            stretched = g_stretched_ms - stretched_before, silent = g_silent_ms - silent_before;
+            stretched_before = g_stretched_ms, silent_before = g_silent_ms;
+            g_sound_least = 1e9;
         }
         const auto now = Clock::now();
         const double ms = std::chrono::duration<double, std::milli>(now - last).count();
@@ -194,6 +292,9 @@ void run() {
         const std::uint64_t shapes_now = ps2::primitives_drawn(), interpreted_now = ps2::vu1_interpreted_calls();
         const std::uint64_t shapes = shapes_now - shapes_before, interpreted = interpreted_now - interpreted_before;
         shapes_before = shapes_now;
+        const std::uint64_t pictures_now = ps2::pictures_drawn();
+        const double pictures = static_cast<double>(pictures_now - pictures_before) / ms * 1000.0;
+        pictures_before = pictures_now;
         interpreted_before = interpreted_now;
 
         const double count = std::max<double>(1.0, static_cast<double>(frames.size()));
@@ -213,32 +314,36 @@ void run() {
         const double graphics_mb = graphics < 0 ? -1.0 : graphics / 1024.0, degrees = battery < 0 ? -1.0 : battery / 10.0;
         if (g_file) {
             std::fprintf(g_file,
-                         "%.1f,%llu,%.1f,%.1f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%.2f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%d,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%llu,%llu,%llu,%.0f,%d,%.1f,%s\n",
+                         "%.1f,%llu,%.1f,%.1f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%.2f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%d,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%llu,%llu,%llu,%.0f,%d,%.1f,%s,%.0f,%.0f,%.0f,%.1f,%s,%d\n",
                          std::chrono::duration<double>(now - begin).count(), static_cast<unsigned long long>(ps2::frames_run()), fps, speed, percentile(times, 0.50),
                          percentile(times, 0.95), percentile(times, 0.99), times.empty() ? 0.0f : times.back(), (total - window_wait - pace_wait) / count, window_wait / count,
                          pace_wait / count, gpu, gpu_known ? gpu * ms / 100.0 / count : -1.0, all, load[kEmulation], load[kVector], load[kVideo], load[kSubmit], load[kTiles], load[kOther],
                          sample.emulation_core, mhz, memory.resident, memory.pss, graphics_mb, memory.swapped, memory.free, static_cast<unsigned long long>(faults),
-                         static_cast<unsigned long long>(interpreted), static_cast<unsigned long long>(shapes), sound, thermal, degrees, held);
+                         static_cast<unsigned long long>(interpreted), static_cast<unsigned long long>(shapes), sound, thermal, degrees, held, sound_least, stretched, silent, pictures, place.level, place.players);
             std::fflush(g_file);
+            if (second > 0) g_slow.second(held, place, recording, fps, pictures, gpu, load[kEmulation], thermal);  // (the first second is the start of the program)
         }
-        char gpu_text[24] = "s/dado";
+        char gpu_text[24] = "?";
         if (gpu_known) std::snprintf(gpu_text, sizeof gpu_text, "%.0f%%", gpu);
         char text[512];
+        const bool pt = g_portuguese.load(std::memory_order_relaxed);
         std::snprintf(text, sizeof text,
-                      "%.1f fps  %.0f%%  p99 %.1f ms\nCPU %.0f%%  emu %.0f  vu %.0f  video %.0f\nGPU %s\nRAM %.0f MB  livre %.0f MB\ngargalo: %s%s", fps, speed, percentile(times, 0.99),
-                      all, load[kEmulation], load[kVector], load[kVideo] + load[kSubmit] + load[kTiles], gpu_text, memory.resident, memory.free, held, thermal >= 2 ? "  QUENTE" : "");
+                      pt ? "%.1f fps  %.0f%%  p99 %.1f ms\nimagens %.0f/s\nCPU %.0f%%  emu %.0f  vu %.0f  video %.0f\nGPU %s\nRAM %.0f MB  livre %.0f MB\ngargalo: %s%s"
+                         : "%.1f fps  %.0f%%  p99 %.1f ms\npictures %.0f/s\nCPU %.0f%%  emu %.0f  vu %.0f  video %.0f\nGPU %s\nRAM %.0f MB  free %.0f MB\nlimit: %s%s", fps, speed, percentile(times, 0.99),
+                      pictures, all, load[kEmulation], load[kVector], load[kVideo] + load[kSubmit] + load[kTiles], gpu_text, memory.resident, memory.free, pt ? held : in_english(held), thermal >= 2 ? (pt ? "  QUENTE" : "  HOT") : "");
         {
             const std::lock_guard<std::mutex> lock(g_mutex);
             g_text = text;
         }
-        std::fprintf(stderr, "[perf] %.1f fps (%.0f%%), p99 %.1f ms; CPU %.0f%% (emu %.0f, vu %.0f, video %.0f, envio %.0f, tiles %.0f); GPU %s; RAM %.0f MB, livre %.0f MB; gargalo %s\n", fps,
-                     speed, percentile(times, 0.99), all, load[kEmulation], load[kVector], load[kVideo], load[kSubmit], load[kTiles], gpu_text, memory.resident, memory.free, held);
+        std::fprintf(stderr, "[perf] %.1f fps (%.0f%%), p99 %.1f ms; CPU %.0f%% (emu %.0f, vu %.0f, video %.0f, envio %.0f, tiles %.0f); GPU %s; RAM %.0f MB, livre %.0f MB; gargalo %s; som fila %.0f a %.0f ms, esticado %.0f ms, falha %.0f ms, imagens %.0f/s\n", fps,
+                     speed, percentile(times, 0.99), all, load[kEmulation], load[kVector], load[kVideo], load[kSubmit], load[kTiles], gpu_text, memory.resident, memory.free, held, sound_least, sound, stretched, silent, pictures);
     }
 }
 
 }  // namespace
 
 bool on() { return g_on.load(std::memory_order_relaxed); }
+void set_portuguese(bool on) { g_portuguese.store(on, std::memory_order_relaxed); }
 
 void start(const std::string &folder) {
     const std::string wanted = ps2::os::env("PS2_PERF");
@@ -251,10 +356,11 @@ void start(const std::string &folder) {
     char name[64];
     std::strftime(name, sizeof name, "/perf_%Y-%m-%d_%H-%M-%S.csv", &local);
     g_file = ps2::os::open(folder + name, "w");
+    g_slow.list = folder + "/gargalos.txt", g_slow.csv = name + 1;
     if (g_file)
         std::fprintf(g_file, "tempo_s,quadro,fps,velocidade_pct,quadro_p50_ms,quadro_p95_ms,quadro_p99_ms,quadro_max_ms,emu_trabalho_ms,espera_video_ms,folga_ms,gpu_pct,gpu_ms_quadro,"
                              "cpu_total_pct,cpu_emulacao_pct,cpu_vu_pct,cpu_video_pct,cpu_envio_pct,cpu_tiles_pct,cpu_outros_pct,nucleo_emulacao,nucleo_mhz,"
-                             "ram_mb,ram_pss_mb,ram_graficos_mb,ram_swap_mb,ram_livre_mb,falhas_pagina,vu_interpretado,formas,som_fila_ms,termico,bateria_c,gargalo\n");
+                             "ram_mb,ram_pss_mb,ram_graficos_mb,ram_swap_mb,ram_livre_mb,falhas_pagina,vu_interpretado,formas,som_fila_ms,termico,bateria_c,gargalo,som_fila_min_ms,som_esticado_ms,som_falha_ms,imagens_s,fase,jogadores\n");
     std::fprintf(stderr, "[perf] CPU, GPU e RAM a cada segundo%s%s\n", g_file ? " em " : " (sem arquivo: nao foi possivel criar)", g_file ? (folder + name).c_str() : "");
     g_on.store(true);
     g_thread = std::thread(run);
@@ -273,15 +379,24 @@ void stop() {
     g_file = nullptr;
 }
 
-void emulation_frame(double window_wait_ms, double pace_wait_ms, double sound_queued_ms) {
+void emulation_frame(double window_wait_ms, double pace_wait_ms, double sound_queued_ms, double stretched_ms, double silent_ms) {
     static Clock::time_point last{};  // the emulation thread's alone
     const auto now = Clock::now();
     const double total = last == Clock::time_point{} ? 0.0 : std::chrono::duration<double, std::milli>(now - last).count();
     last = now;
     if (total <= 0.0) return;
+    const bool asked = [] {  // the place, once for each report
+        const std::lock_guard<std::mutex> lock(g_mutex);
+        return g_frames.empty();
+    }();
+    const ps2::game_menu::Place place = asked ? ps2::game_menu::place() : ps2::game_menu::Place();
+    const std::string recording = asked ? ps2::recording_name() : std::string();
     const std::lock_guard<std::mutex> lock(g_mutex);
+    if (asked) g_place = place, g_recording = recording;
     g_frames.push_back({static_cast<float>(total), static_cast<float>(window_wait_ms), static_cast<float>(pace_wait_ms)});
     g_sound_ms = sound_queued_ms;
+    g_sound_least = std::min(g_sound_least, sound_queued_ms);
+    g_stretched_ms = stretched_ms, g_silent_ms = silent_ms;
 }
 
 void device(int graphics_kb, int thermal, int battery_decidegrees) {

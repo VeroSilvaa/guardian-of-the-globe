@@ -113,7 +113,7 @@ int usage() {
                  "usage: ps2run [elf] [--arg text]... [--frames n] [--ntsc] [--misses file]\n"
                  "              [--disc image.iso] [--memcard card.ps2] [--pal | --ntsc] [--trace-syscalls] [--trace-io] [--trace-threads]\n"
                  "              [--trace-iop] [--trace-iop-hle] [--frames-dir dir] [--frame-every n] [--frame-at n]...\n"
-                 "              [--press frame:button[+button][:frames]]... [--window] [--fullscreen]\n"
+                 "              [--press|--press2|--press3 frame:button[+button][:frames]]... [--window] [--fullscreen]\n"
                  "              [--save-state frame:file] [--load-state file|newest] [--quick-dir dir] [--widescreen] [--patches file]\n"
                  "              [--record file] [--no-record] [--replay file [--replay-continue]] [--rtc seconds] [--game-dir dir]\n");
     return 2;
@@ -652,6 +652,49 @@ static int run_threads_headless(const std::function<int()> &emulate) {
     std::_Exit(result);
 }
 
+#if defined(PS2_WINDOW) && !defined(__ANDROID__)
+// The program opened with a double-click, with no launcher: the disc image is the .iso in the folder "game" beside it (or beside the project, for a program
+// still in build/native-<name>), and "Saves" next to that folder keeps the memory card, the keys, the logs and the recordings. This is how the version for
+// three players is started, so they are switched on (PS2_COOP3=0 leaves two). Answers the arguments, or none after saying what is missing.
+static std::vector<std::string> start_without_launcher(const char *name) {
+    namespace fs = std::filesystem;
+    std::error_code error;
+#ifdef _WIN32
+    std::wstring file(32768, L'\0');
+    file.resize(GetModuleFileNameW(nullptr, file.data(), static_cast<DWORD>(file.size())));
+    const fs::path here = fs::path(file).parent_path();
+#else
+    const fs::path here = fs::read_symlink("/proc/self/exe", error).parent_path();
+#endif
+    fs::path root = here, iso;
+    for (int up = 0; up < 3 && iso.empty() && !root.empty(); ++up) {
+        if (up) root = root.parent_path();
+        std::vector<fs::path> found;
+        for (fs::directory_iterator it(root / "game", error), end; !error && it != end; it.increment(error)) {
+            std::string kind = ps2::os::utf8(it->path().extension());
+            std::transform(kind.begin(), kind.end(), kind.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (kind == ".iso") found.push_back(it->path());
+        }
+        std::sort(found.begin(), found.end());
+        if (!found.empty()) iso = found.front();
+    }
+    if (iso.empty()) {
+        fs::create_directories(here / "game", error);
+        const std::string say = "Coloque a ISO do jogo nesta pasta e abra de novo:\nPut the game's ISO in this folder and start again:\n\n" + ps2::os::utf8(here / "game");
+        std::fprintf(stderr, "%s\n", say.c_str());
+#ifdef _WIN32
+        MessageBoxW(nullptr, ps2::os::path(say).wstring().c_str(), L"Ben 10", MB_OK | MB_ICONINFORMATION);
+#endif
+        return {};
+    }
+    const fs::path saves = root / "Saves";
+    for (const char *folder : {"vu0", "vu1"}) fs::create_directories(saves / folder, error);
+    if (ps2::os::env("PS2_COOP3").empty()) ps2::os::set_env("PS2_COOP3", "1");
+    if (ps2::os::env("PS2_WINDOW_TITLE").empty()) ps2::os::set_env("PS2_WINDOW_TITLE", "Ben 10: Protector of Earth");
+    return {name, "--disc", ps2::os::utf8(iso), "--game-dir", ps2::os::utf8(saves), "--memcard", ps2::os::utf8(saves / "ben10.ps2"), "--quick-dir", ps2::os::utf8(saves), "--window"};
+}
+#endif
+
 #ifdef __ANDROID__
 #define main ps2run_main  // SDL's Java activity calls SDL_main (host/android_main.cpp), which calls this
 int ps2run_main(int argc, char **argv);
@@ -689,6 +732,18 @@ int main(int argc, char **argv) {
     // the file itself and the saves go beside it. Any option after the name still works (--frames, --window, ...).
     ps2::disc::SelfBundleInfo bundle_info;
     const bool use_self_bundle = (argc < 2 || argv[1][0] == '-') && ps2::disc::detect_self_bundle(&bundle_info);
+#if defined(PS2_WINDOW) && !defined(__ANDROID__)
+    std::vector<std::string> own_args;
+    std::vector<char *> own_argv;
+    if (argc < 2 && !use_self_bundle) {
+        own_args = start_without_launcher(argc ? argv[0] : "ps2run");
+        if (own_args.empty()) return 1;
+        for (std::string &a : own_args) own_argv.push_back(a.data());
+        argc = static_cast<int>(own_argv.size());
+        own_argv.push_back(nullptr);
+        argv = own_argv.data();
+    }
+#endif
     if (argc < 2 && !use_self_bundle) return usage();
     const bool from_disc = use_self_bundle || argv[1][0] == '-';
     std::string program = from_disc ? std::string() : argv[1];
@@ -783,9 +838,10 @@ int main(int argc, char **argv) {
         else if (a == "--trace-iop-hle") ps2::g_options.trace_iop_hle = true;
         else if (a == "--frames-dir" && i + 1 < argc) ps2::g_options.frames_dir = argv[++i];
         else if (a == "--frame-at" && i + 1 < argc) ps2::g_options.frame_capture_frames.push_back(std::strtoull(argv[++i], nullptr, 10));
-        else if (a == "--press" && i + 1 < argc) {
+        else if ((a == "--press" || a == "--press2" || a == "--press3") && i + 1 < argc) {  // --press2: the pad in port 2, which is plugged in then; --press3: the third one (coop3.cpp)
             ps2::Press press;
             if (!ps2::parse_press(argv[++i], press)) return usage();
+            press.pad = a == "--press3" ? 2 : a == "--press2" ? 1 : 0;
             ps2::g_options.presses.push_back(press);
         }
         else if (a == "--axis" && i + 1 < argc) {

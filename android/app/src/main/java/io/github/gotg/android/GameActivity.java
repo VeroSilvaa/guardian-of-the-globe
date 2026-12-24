@@ -5,6 +5,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.hardware.input.InputManager;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -15,6 +16,7 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.view.InputDevice;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
@@ -29,7 +31,7 @@ import org.libsdl.app.SDLActivity;
  * Extras aceitos (usados pelo gotg.sh): "env" = "PS2_X=1;PS2_Y=2" (as chaves PS2_* do programa) e "args" = opcoes de linha de
  * comando separadas por "|" (por exemplo "--load-state|newest").
  */
-public class GameActivity extends SDLActivity {
+public class GameActivity extends SDLActivity implements InputManager.InputDeviceListener {
     static native void nativePad(int buttons, int lx, int ly, int rx, int ry);
     static native boolean nativeMenuOpen();
     static native String nativePerfText();
@@ -42,6 +44,7 @@ public class GameActivity extends SDLActivity {
     private TextView perf;
     private TouchPad pad;
     private File iso;
+    private boolean menuOpen, controller;
 
     @Override
     protected String[] getLibraries() { return new String[] {"SDL2", "main"}; }
@@ -104,6 +107,46 @@ public class GameActivity extends SDLActivity {
         perf.setClickable(false);
         mLayout.addView(perf, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         showChoices();
+        ((InputManager) getSystemService(Context.INPUT_SERVICE)).registerInputDeviceListener(this, ui);
+        findController();
+        if (BuildConfig.TESTES) Trials.stopLater(this);
+    }
+
+    @Override
+    protected void onDestroy() {
+        ((InputManager) getSystemService(Context.INPUT_SERVICE)).unregisterInputDeviceListener(this);
+        super.onDestroy();
+    }
+
+    // --- com um controle ligado os botoes da tela somem; sem ele, voltam ---
+
+    @Override
+    public void onInputDeviceAdded(int id) { findController(); }
+
+    @Override
+    public void onInputDeviceRemoved(int id) { findController(); }
+
+    @Override
+    public void onInputDeviceChanged(int id) { findController(); }
+
+    private void findController() {
+        boolean found = false;
+        for (int id : InputDevice.getDeviceIds()) found |= isController(InputDevice.getDevice(id));
+        if (found == controller) return;
+        controller = found;
+        showPad();
+    }
+
+    /** Pede analogico e botao A: em alguns celulares o leitor de digital ou os botoes laterais se dizem "gamepad". */
+    private static boolean isController(InputDevice d) {
+        return d != null && !d.isVirtual() && d.supportsSource(InputDevice.SOURCE_GAMEPAD) && d.supportsSource(InputDevice.SOURCE_JOYSTICK)
+                && d.getMotionRange(MotionEvent.AXIS_X, InputDevice.SOURCE_JOYSTICK) != null && d.hasKeys(KeyEvent.KEYCODE_BUTTON_A)[0];
+    }
+
+    private void showPad() {
+        boolean show = !menuOpen && !controller;
+        if (!show) pad.release();
+        pad.setVisibility(show ? View.VISIBLE : View.GONE);
     }
 
     private void showChoices() {
@@ -120,14 +163,20 @@ public class GameActivity extends SDLActivity {
         runOnUiThread(this::showChoices);
     }
 
-    void menuShown(boolean on) { runOnUiThread(() -> pad.setVisibility(on ? View.GONE : View.VISIBLE)); }
+    void menuShown(boolean on) {
+        runOnUiThread(() -> {
+            menuOpen = on;
+            showPad();
+        });
+    }
 
     void update(boolean portuguese) { runOnUiThread(() -> Updater.run(this, portuguese)); }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        Updater.answer(this, intent);
+        int status = Updater.answer(this, intent);
+        if (status > 0) nativeNote(status == android.content.pm.PackageInstaller.STATUS_FAILURE_ABORTED ? "Update: -" : "Update: " + status);
     }
 
     @Override
@@ -146,6 +195,7 @@ public class GameActivity extends SDLActivity {
         ui.removeCallbacks(textTask);
         if (measureThread != null) measureThread.quitSafely();
         measureThread = null;
+        if (iso != null) Reports.copy(this);
         super.onPause();
     }
 

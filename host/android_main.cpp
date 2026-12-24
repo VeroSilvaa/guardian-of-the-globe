@@ -170,6 +170,11 @@ extern "C" SDLMAIN_DECLSPEC int SDL_main(int argc, char *argv[]) {
     // (--misses, the vu0 and vu1 folders) and scripts/android/gotg.sh sincronizar takes it into the next build.
     default_env("PS2_EE_LIVE", "0");
     default_env("PS2_VU_LIVE", "0");
+    // The phone's own triangle hardware draws the picture (hwdraw.cpp): on a Mali-G57 more than twice as fast as the compute program, which
+    // stays the way of the PC. PS2_GPU_HW=0 goes back to it.
+    default_env("PS2_GPU_HW", "1");
+    default_env("PS2_GPU_HW_INDEP_MAX", "all");
+    default_env("PS2_GPU_HW_SWITCH_MIN", "0");
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
     SDL_SetHint(SDL_HINT_ACCELEROMETER_AS_JOYSTICK, "0");
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "1");  // a finger works the quick menu

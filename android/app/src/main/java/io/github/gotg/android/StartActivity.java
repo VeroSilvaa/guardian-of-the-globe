@@ -14,23 +14,25 @@ import android.provider.Settings;
 import java.io.File;
 
 /**
- * O icone do app abre o jogo direto: nao ha tela inicial. Aqui so se confere a permissao de ler a pasta B10 e se a ISO esta la; quando
+ * O icone do app abre o jogo direto: nao ha tela inicial. Aqui so se confere a permissao de ler a pasta B10, se ha nela uma versao nova do app e se a ISO esta la; quando
  * falta alguma coisa aparece uma mensagem.
  */
 public class StartActivity extends Activity {
     private AlertDialog dialog;
-    private boolean asked;
+    private boolean asked, skipped;  // skipped: o aviso de versao nova ja apareceu desta vez
 
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         asked = state != null && state.getBoolean("asked");
+        skipped = state != null && state.getBoolean("skipped");
     }
 
     @Override
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         out.putBoolean("asked", asked);
+        out.putBoolean("skipped", skipped);
     }
 
     @Override
@@ -54,6 +56,12 @@ public class StartActivity extends Activity {
         }
         File folder = Options.shared();
         if (!folder.isDirectory()) folder.mkdirs();
+        Reports.copy(this);
+        if (!skipped && Updater.newest(this) != null) {
+            skipped = true;
+            startActivity(new Intent(this, UpdateActivity.class));  // a volta passa por onResume
+            return;
+        }
         if (Options.iso(this) == null) {
             String other = Options.otherDisc();
             String text = other == null ? getString(R.string.sem_iso, Options.FOLDER, folder.getPath())
@@ -61,6 +69,7 @@ public class StartActivity extends Activity {
             show(text, R.string.tentar, this::check);
             return;
         }
+        if (BuildConfig.TESTES && Trials.next(this)) return;
         startActivity(new Intent(this, GameActivity.class));
         finish();
     }

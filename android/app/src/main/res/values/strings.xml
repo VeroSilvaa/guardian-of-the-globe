@@ -7,4 +7,9 @@
     <string name="permitir">Allow</string>
     <string name="tentar">Try again</string>
     <string name="sair">Exit</string>
+    <string name="versao_nova">A new version is available in the B10 folder.\n\nNew: %1$s\nInstalled: %2$s\n\nYour saves are kept. The app closes when the update is done: open it again.</string>
+    <string name="atualizar">Update</string>
+    <string name="pular">Skip</string>
+    <string name="preparando">Preparing the update\u2026</string>
+    <string name="nao_instalou">The update was not installed.</string>
 </resources>

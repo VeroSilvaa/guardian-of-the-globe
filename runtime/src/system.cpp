@@ -23,9 +23,11 @@
 #include "ps2/state.hpp"
 #include "ps2/state_request.hpp"
 #include "ps2/system.hpp"
+#include "ps2/coop3.hpp"
 #include "ps2/video.hpp"
 
 #ifdef __EMSCRIPTEN__
+#include <malloc.h>
 #include <emscripten.h>
 #endif
 
@@ -84,7 +86,7 @@ struct PadSample {
 namespace quick {
 // Called by vblank with the pad state the host asked for; a recording notes it, a replay replaces it by the recorded one. `apply` is the
 // set of ports (bit 0 = port 1) that must be given to the game: the ones the host changed, and all of them at the first frame.
-void pads_hook(PadSample (&pads)[2], unsigned &apply);
+void pads_hook(PadSample (&pads)[3], unsigned &apply);
 bool replaying();
 // every frame: the checkpoints of a recording or a replay
 void frame_check();
@@ -122,6 +124,7 @@ void (*g_state_complete)(bool, bool) = nullptr;
 
 std::atomic<std::uint32_t> g_video_options{0};
 std::atomic<std::uint32_t> g_video_scale{1};
+std::atomic<bool> g_fill_screen{false};
 
 std::uint64_t next_event_time() {
     std::uint64_t t = UINT64_MAX;
@@ -168,19 +171,26 @@ void dump_frame() {
 
 void apply_presses() {
     // Once the last press is over the pad is left alone, so the web page's live input works after a scripted start.
-    std::uint64_t last = 0;
-    for (const Press &p : g_options.presses) last = std::max<std::uint64_t>(last, p.frame + p.frames);
-    if (!g_options.presses.empty() && g_frames <= last) {
+    for (int pad = 0; pad < 3; ++pad) {
+        std::uint64_t last = 0;
+        bool any = false;
+        for (const Press &p : g_options.presses)
+            if (p.pad == pad) {
+                last = std::max<std::uint64_t>(last, p.frame + p.frames);
+                any = true;
+            }
+        if (!any || g_frames > last) continue;
+        if (pad) set_pad_connected(pad, true);
         std::uint16_t mask = 0;
         std::uint8_t stick = 0;
         for (const Press &p : g_options.presses)
-            if (g_frames >= p.frame && g_frames < p.frame + p.frames) {
+            if (p.pad == pad && g_frames >= p.frame && g_frames < p.frame + p.frames) {
                 mask |= p.buttons;
                 stick |= p.stick;
             }
-        set_pad_buttons(mask, 0);
-        set_pad_axis(2, (stick & 4u) ? 0x00 : (stick & 8u) ? 0xFF : 0x80, 0);
-        set_pad_axis(3, (stick & 1u) ? 0x00 : (stick & 2u) ? 0xFF : 0x80, 0);
+        set_pad_buttons(mask, pad);
+        set_pad_axis(2, (stick & 4u) ? 0x00 : (stick & 8u) ? 0xFF : 0x80, pad);
+        set_pad_axis(3, (stick & 1u) ? 0x00 : (stick & 2u) ? 0xFF : 0x80, pad);
     }
     if (!g_options.axis_presses.empty()) {
         // Outside a hold the stick rests; within one it takes the given tilt.
@@ -192,7 +202,7 @@ void apply_presses() {
 }
 
 std::mutex g_pad_lock;
-PadSample g_pad_in[2];
+PadSample g_pad_in[3];  // the third one is for coop3.cpp only
 unsigned g_pad_dirty = 0;  // ports whose state the host changed since the last frame
 
 void pad_init() {
@@ -204,13 +214,14 @@ void pad_init() {
 }
 
 void latch_pads() {
-    PadSample pads[2];
+    PadSample pads[3];
     unsigned apply;
     {
         std::lock_guard<std::mutex> hold(g_pad_lock);
         pad_init();
         pads[0] = g_pad_in[0];
         pads[1] = g_pad_in[1];
+        pads[2] = g_pad_in[2];
         apply = g_pad_dirty;
         g_pad_dirty = 0;
     }
@@ -230,6 +241,12 @@ void latch_pads() {
         iop::sio2::set_pressure(p, 8, pads[p].l2);
         iop::sio2::set_pressure(p, 9, pads[p].r2);
         iop::sio2::set_connected(p, pads[p].connected);
+    }
+    if (coop3::on()) {
+        static PadSample third;
+        if (apply & 4u) third = pads[2];
+        coop3::set_pad(third.buttons, third.axes, third.connected);
+        coop3::frame();
     }
 }
 
@@ -508,6 +525,24 @@ bool request_state_operation(bool loading, const char *path, void (*complete)(bo
 void set_video_options(std::uint32_t options) { g_video_options.store(options, std::memory_order_relaxed); }
 std::uint32_t video_options() { return g_video_options.load(std::memory_order_relaxed); }
 void set_video_scale(std::uint32_t scale) { g_video_scale.store(scale, std::memory_order_relaxed); }
+std::atomic<int> g_picture_limit{[] {
+    const char *const asked = std::getenv("PS2_PICTURES");
+    return asked && std::strcmp(asked, "30") == 0 ? 30 : asked && std::strcmp(asked, "auto") == 0 ? 0 : 60;
+}()};
+std::atomic<float> g_behind{0.0f}, g_behind_two{0.0f};
+std::atomic<std::uint64_t> g_pictures_drawn{0};
+void set_picture_limit(int limit) { g_picture_limit.store(limit, std::memory_order_relaxed); }
+int picture_limit() { return g_picture_limit.load(std::memory_order_relaxed); }
+void set_behind(float ms, float two) {
+    g_behind.store(ms, std::memory_order_relaxed);
+    g_behind_two.store(two, std::memory_order_relaxed);
+}
+float behind_two() { return g_behind_two.load(std::memory_order_relaxed); }
+float behind() { return g_behind.load(std::memory_order_relaxed); }
+std::uint64_t pictures_drawn() { return g_pictures_drawn.load(std::memory_order_relaxed); }
+void count_picture() { g_pictures_drawn.fetch_add(1, std::memory_order_relaxed); }
+void set_fill_screen(bool on) { g_fill_screen.store(on, std::memory_order_relaxed); }
+bool fill_screen() { return g_fill_screen.load(std::memory_order_relaxed); }
 std::uint32_t video_scale() { return g_video_scale.load(std::memory_order_relaxed); }
 
 namespace {
@@ -638,6 +673,8 @@ void quick_request(QuickKey) {}
 bool quick_notice(QuickNotice &) { return false; }
 void quick_watchdog() {}
 std::string quick_folder(const char *) { return {}; }
+std::string recording_name() { return {}; }
+void keep_recording() {}
 std::string quick_newest_state() { return {}; }
 #endif
 
@@ -1148,21 +1185,21 @@ std::uint64_t frames_run() { return g_frames; }
 std::uint64_t primitives_drawn() { return gs::primitives_drawn(); }
 // The host's pad state waits in g_pad_in until the next frame (latch_pads); only the values that change mark a port as changed.
 void set_pad_buttons(std::uint16_t pressed, int pad) {
-    if (pad < 0 || pad > 1) return;
+    if (pad < 0 || pad > 2) return;
     std::lock_guard<std::mutex> hold(g_pad_lock);
     pad_init();
     if (g_pad_in[pad].buttons != pressed) g_pad_dirty |= 1u << pad;
     g_pad_in[pad].buttons = pressed;
 }
 void set_pad_axis(int axis, std::uint8_t value, int pad) {
-    if (pad < 0 || pad > 1 || axis < 0 || axis > 3) return;
+    if (pad < 0 || pad > 2 || axis < 0 || axis > 3) return;
     std::lock_guard<std::mutex> hold(g_pad_lock);
     pad_init();
     if (g_pad_in[pad].axes[axis] != value) g_pad_dirty |= 1u << pad;
     g_pad_in[pad].axes[axis] = value;
 }
 void set_pad_pressure(int button, std::uint8_t value, int pad) {
-    if (pad < 0 || pad > 1 || (button != 8 && button != 9)) return;
+    if (pad < 0 || pad > 2 || (button != 8 && button != 9)) return;
     std::lock_guard<std::mutex> hold(g_pad_lock);
     pad_init();
     std::uint8_t &slot = button == 8 ? g_pad_in[pad].l2 : g_pad_in[pad].r2;
@@ -1170,7 +1207,7 @@ void set_pad_pressure(int button, std::uint8_t value, int pad) {
     slot = value;
 }
 void set_pad_connected(int pad, bool connected) {
-    if (pad < 0 || pad > 1) return;
+    if (pad < 0 || pad > 2) return;
     std::lock_guard<std::mutex> hold(g_pad_lock);
     pad_init();
     if (g_pad_in[pad].connected != connected) g_pad_dirty |= 1u << pad;

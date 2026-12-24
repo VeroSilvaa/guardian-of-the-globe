@@ -76,14 +76,19 @@ struct LiveBatch {
     const std::uint64_t *reads;    // byte ranges (low, high) of the textures the batch reads
     std::uint32_t read_count;
     std::uint64_t frame;
+    const std::uint64_t *idents;   // per setup: a number for its texture as it is now (memory, palette and format), 0 when it is not to be kept decoded
 };
 struct LiveDisplay {
     std::uint32_t fbp, fbw, psm, dbx, dby, width, height, scratch_at;
     bool halved, overlay;
 };
 bool live_init(Context &ctx);                  // after the device exists; false: the painter draws everything
+bool live_scale_ready(std::uint32_t scale);     // the programs for that resolution are made (the first question starts it)
+bool live_rescale(Context &ctx);                // the internal scale changed: ctx has the new buffers (false: the painter draws everything from now on)
 bool live_on();
 void live_position(std::uint32_t commands);   // compute commands queued so far in this submit: gpu.cpp says it before every call below
+void live_passable(std::uint32_t command, const std::uint64_t *writes, std::uint32_t count);  // that compute command only writes these byte ranges (low, high pairs) and palette slots new to the submit
+std::uint64_t live_drawn();  // draws given to the card so far: a picture with no new ones (and no other work) is the last one again
 int live_route(const std::uint32_t *setup);    // 0 painter, 1 card, 2 either (the chip draws nothing for it)
 bool live_waits();                             // the last live_route answered 0 only because a pipeline is still being made
 bool live_ready_changed(std::uint64_t &seen);  // a pipeline finished since `seen` (updated)
@@ -92,7 +97,7 @@ void live_shape(int look, const std::uint32_t *setup, const std::uint32_t *rec, 
 bool live_batch(const LiveBatch &b);           // the batch is drawn by the card (false: nothing was done, the painter takes it)
 void live_painter(const LiveBatch &b);         // the painter draws this batch: write back what it reads, mark what it writes
 void live_reader(std::uint64_t lo, std::uint64_t hi);  // someone reads graphics memory [lo, hi) at this point of the command stream
-void live_writer(std::uint64_t lo, std::uint64_t hi);  // someone overwrites graphics memory [lo, hi) here
+void live_writer(std::uint64_t lo, std::uint64_t hi, std::uint64_t whole_lo = 0, std::uint64_t whole_hi = 0);  // someone overwrites graphics memory [lo, hi) here; every byte of [whole_lo, whole_hi), which is whole pages
 bool live_display(const LiveDisplay &d, const std::uint32_t *params, std::uint32_t count);  // the picture comes from a target (the display op is queued); false: the old way
 void live_state_loaded();                      // memory was replaced by a saved state: every target is dropped, nothing is written back
 // the processor-side record of palette alpha, fed in the order of the game's writes.

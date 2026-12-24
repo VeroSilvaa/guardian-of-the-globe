@@ -21,6 +21,7 @@ struct Press {
     std::uint32_t frames;
     std::uint16_t buttons;
     std::uint8_t stick = 0;
+    int pad = 0;
 };
 
 struct Patch {
@@ -204,6 +205,10 @@ bool quick_notice(QuickNotice &notice);
 void quick_watchdog();
 // The folder for "states", "reports" or "logs": next to the memory card file (else next to the program), or --quick-dir.
 std::string quick_folder(const char *kind);
+// The pad recording that is being written: "<file> <when it began>", empty if none (emulation thread). A file is renamed when its quick save is
+// loaded again; the time inside it ("recorded ...") stays.
+std::string recording_name();
+void keep_recording();  // the one being written is not replaced by the next attempts (any thread)
 // The newest quick save, "" when there is none (--load-state newest).
 std::string quick_newest_state();
 

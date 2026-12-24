@@ -17,7 +17,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 
 /**
- * "Atualizar" do menu do jogo: procura na pasta B10 um APK deste app mais novo que o instalado e o entrega ao instalador do Android.
+ * O aviso ao abrir (UpdateActivity) e "Atualizar" do menu do jogo: procura na pasta B10 um APK deste app mais novo que o instalado e o entrega ao instalador do Android.
  * Nada vem da internet: o APK contem o jogo traduzido e por isso nao e publicado em lugar nenhum.
  */
 final class Updater {
@@ -25,17 +25,30 @@ final class Updater {
 
     private Updater() {}
 
-    static void run(Activity a, boolean portuguese) {
+    /** O APK deste app mais novo que o instalado na pasta B10; null quando nao ha. */
+    static File newest(Activity a) {
         File newest = null;
         long best = installed(a);
         File[] files = Options.shared().listFiles((d, n) -> n.toLowerCase(java.util.Locale.ROOT).endsWith(".apk"));
         if (files != null)
             for (File f : files) {
-                PackageInfo p = a.getPackageManager().getPackageArchiveInfo(f.getPath(), 0);
-                if (p == null || !a.getPackageName().equals(p.packageName) || p.getLongVersionCode() <= best) continue;
-                best = p.getLongVersionCode();
+                long version = version(a, f);
+                if (version <= best) continue;
+                best = version;
                 newest = f;
             }
+        return newest;
+    }
+
+    /** 0: nao e um APK deste app. */
+    static long version(Activity a, File apk) {
+        PackageInfo p = a.getPackageManager().getPackageArchiveInfo(apk.getPath(), 0);
+        return p == null || !a.getPackageName().equals(p.packageName) ? 0 : p.getLongVersionCode();
+    }
+
+    /** "Atualizar" no menu, com o jogo aberto. */
+    static void run(Activity a, boolean portuguese) {
+        File newest = newest(a);
         if (newest == null) {
             GameActivity.nativeNote(portuguese ? "Nenhum APK mais novo em " + Options.FOLDER : "No newer APK in " + Options.FOLDER);
             return;
@@ -46,11 +59,15 @@ final class Updater {
             return;
         }
         GameActivity.nativeNote(portuguese ? "Preparando " + newest.getName() : "Preparing " + newest.getName());
-        File apk = newest;
-        new Thread(() -> install(a, apk, portuguese), "atualizacao").start();
+        start(a, GameActivity.class, newest, () -> GameActivity.nativeNote(portuguese ? "N\u00e3o foi poss\u00edvel instalar" : "The update could not be installed"));
     }
 
-    private static long installed(Activity a) {
+    /** Entrega o APK ao instalador; a resposta dele chega em onNewIntent da tela "screen". failed e chamado fora da thread da tela. */
+    static void start(Activity a, Class<? extends Activity> screen, File apk, Runnable failed) {
+        new Thread(() -> install(a, screen, apk, failed), "atualizacao").start();
+    }
+
+    static long installed(Activity a) {
         try {
             return a.getPackageManager().getPackageInfo(a.getPackageName(), 0).getLongVersionCode();
         } catch (PackageManager.NameNotFoundException e) {
@@ -58,7 +75,7 @@ final class Updater {
         }
     }
 
-    private static void install(Activity a, File apk, boolean portuguese) {
+    private static void install(Activity a, Class<? extends Activity> screen, File apk, Runnable failed) {
         PackageInstaller installer = a.getPackageManager().getPackageInstaller();
         int id = -1;
         try {
@@ -72,27 +89,28 @@ final class Updater {
                     for (int n; (n = in.read(buffer)) > 0;) out.write(buffer, 0, n);
                     session.fsync(out);
                 }
-                Intent status = new Intent(a, GameActivity.class).setAction(STATUS);
+                Intent status = new Intent(a, screen).setAction(STATUS);
                 int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0);
                 session.commit(PendingIntent.getActivity(a, id, status, flags).getIntentSender());
             }
         } catch (IOException | RuntimeException e) {
             Log.w("GuardianGlobe", "atualizacao: " + e);
             if (id >= 0) installer.abandonSession(id);
-            GameActivity.nativeNote(portuguese ? "N\u00e3o foi poss\u00edvel instalar" : "The update could not be installed");
+            failed.run();
         }
     }
 
-    /** A resposta do instalador, que volta para a tela do jogo. */
-    static void answer(Activity a, Intent intent) {
-        if (intent == null || !STATUS.equals(intent.getAction())) return;
+    /** A resposta do instalador, que volta para a tela que o chamou. Mais que 0: nao instalou. */
+    static int answer(Activity a, Intent intent) {
+        if (intent == null || !STATUS.equals(intent.getAction())) return 0;
         int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
         if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
             Intent confirm = intent.getParcelableExtra(Intent.EXTRA_INTENT);
             if (confirm != null) a.startActivity(confirm);
-        } else if (status != PackageInstaller.STATUS_SUCCESS) {
-            Log.w("GuardianGlobe", "atualizacao: " + status + " " + intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE));
-            GameActivity.nativeNote(status == PackageInstaller.STATUS_FAILURE_ABORTED ? "Update: -" : "Update: " + status);
+            return 0;
         }
+        if (status != PackageInstaller.STATUS_SUCCESS)
+            Log.w("GuardianGlobe", "atualizacao: " + status + " " + intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE));
+        return status;
     }
 }

@@ -53,6 +53,11 @@ final class TouchPad extends View {
     /** false: so o botao MENU fica na tela, para quem joga com controle; sem ele nao haveria como trazer os outros de volta. */
     void setPlaying(boolean on) {
         playing = on;
+        release();
+    }
+
+    /** Solta tudo o que estava apertado. */
+    void release() {
         stickPointer = -1;
         knobX = knobY = 0;
         held = 0;
@@ -69,7 +74,7 @@ final class TouchPad extends View {
         }
         stickX = 0.27f * h;
         stickY = 0.81f * h;
-        stickRadius = 0.13f * h;
+        stickRadius = 0.11f * h;
     }
 
     @Override

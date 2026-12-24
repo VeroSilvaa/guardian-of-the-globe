@@ -27,6 +27,7 @@ android {
         versionName '1.0.1-android1'
         buildConfigField 'String', 'JOGO', "\"${game}\""
         buildConfigField 'String', 'PROGRAMA', "\"${boot}\""
+        buildConfigField 'boolean', 'TESTES', option('testes', 'false')   // le B10/teste.txt (Trials.java); fora das versoes normais
         ndk { abiFilters(*abis) }
         externalNativeBuild {
             cmake {

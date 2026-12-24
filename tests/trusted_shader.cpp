@@ -16,6 +16,8 @@ int main() {
     check(trusted_shader(0x10de, true, ""), false, "NVIDIA on Windows defaults off");
     check(trusted_shader(0x1002, true, ""), false, "AMD on Windows defaults off");
     check(trusted_shader(0, true, ""), false, "unknown vendor defaults off");
+    check(trusted_shader(0x13b5, false, ""), true, "Mali defaults on");
+    check(trusted_shader(0x13b5, false, "0"), false, "0 turns Mali off");
     check(trusted_shader(0x8086, true, "0"), false, "0 turns Intel on Windows off");
     check(trusted_shader(0x10de, false, "1"), true, "1 turns NVIDIA on Linux on");
     check(trusted_shader(0x8086, false, "1"), true, "1 turns Intel on Linux on");

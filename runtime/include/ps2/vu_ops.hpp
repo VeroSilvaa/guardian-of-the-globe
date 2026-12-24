@@ -8,6 +8,8 @@
 #include <smmintrin.h>
 #elif defined(__SSE2__)
 #include <emmintrin.h>
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 
 #include <algorithm>
@@ -789,6 +791,14 @@ PS2_VU_INLINE v4u vfix(v4u x) {
     const __m128 normal = _mm_cmpge_ps(clamped, _mm_castsi128_ps(_mm_set1_epi32(0x00800000)));
     return (v4u)_mm_or_si128(_mm_and_si128(xi, _mm_set1_epi32(static_cast<int>(0x80000000u))), _mm_castps_si128(_mm_and_ps(clamped, normal)));
 }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+// The SSE4.1 steps on ARM: integer operations only (tests/test_vu_neon.cpp compares every input with vfix_generic).
+PS2_VU_INLINE v4u vfix(v4u x) {
+    const uint32x4_t xi = (uint32x4_t)x;
+    const uint32x4_t clamped = vminq_u32(vbicq_u32(xi, vdupq_n_u32(0x80000000u)), vdupq_n_u32(0x7F7FFFFFu));
+    const uint32x4_t normal = vandq_u32(clamped, vcgtq_u32(clamped, vdupq_n_u32(0x007FFFFFu)));
+    return (v4u)vbslq_u32(vdupq_n_u32(0x80000000u), xi, normal);
+}
 #else
 PS2_VU_INLINE v4u vfix(v4u x) { return vfix_generic(x); }
 #endif
@@ -838,6 +848,11 @@ PS2_VU_INLINE v4u vftoi(v4u x, int fraction) {
     const __m128i t = _mm_cvttps_epi32(f);
     const __m128 big = _mm_cmpge_ps(f, _mm_set1_ps(2147483648.0f));
     return (v4u)_mm_xor_si128(t, _mm_castps_si128(big));
+}
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+// FCVTZS truncates and stops at both ends of the integer range, which is what the PS2 does.
+PS2_VU_INLINE v4u vftoi(v4u x, int fraction) {
+    return (v4u)vcvtq_s32_f32(vmulq_n_f32((float32x4_t)vfix(x), static_cast<float>(1u << fraction)));
 }
 #else
 PS2_VU_INLINE v4u vftoi(v4u x, int fraction) { return vftoi_generic(x, fraction); }
@@ -893,6 +908,29 @@ PS2_VU_INLINE void flags(Vu0Regs &r, v4u v, unsigned dest) {
     status |= (status & 0xFu) << 6;
     r.status = (status & ~0x30u) | (r.status & 0x30u);
 }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+// The MAC flags of the four lanes: lane x is bit 3 of each nibble, so each lane adds its own bits and one sum gathers them.
+PS2_VU_INLINE std::uint32_t neon_mac(v4u v) {
+    const uint32x4_t x = (uint32x4_t)v;
+    const uint32x4_t zero = vceqzq_u32(vandq_u32(x, vdupq_n_u32(0x7F800000u)));
+    const uint32x4_t sign = vcltzq_s32((int32x4_t)x);
+    const uint32x4_t over = vceqq_u32(vorrq_u32(x, vdupq_n_u32(0x80000000u)), vdupq_n_u32(0xFFFFFFFFu));
+    const uint32x4_t lane = (uint32x4_t)(v4u){0x8888u, 0x4444u, 0x2222u, 0x1111u};
+    uint32x4_t bits = vandq_u32(zero, vdupq_n_u32(0x000Fu));
+    bits = vorrq_u32(bits, vandq_u32(sign, vdupq_n_u32(0x00F0u)));
+    bits = vorrq_u32(bits, vandq_u32(over, vdupq_n_u32(0xF000u)));
+    return vaddvq_u32(vandq_u32(bits, lane));
+}
+PS2_VU_INLINE void flags(Vu0Regs &r, v4u v, unsigned dest) {
+    const std::uint32_t mac = neon_mac(v) & (dest * 0x1111u);
+    r.mac = mac;
+    std::uint32_t status = r.status & 0xFF0u;
+    if (mac & 0x000Fu) status |= 0x1u;
+    if (mac & 0x00F0u) status |= 0x2u;
+    if (mac & 0xF000u) status |= 0x8u;
+    status |= (status & 0xFu) << 6;
+    r.status = (status & ~0x30u) | (r.status & 0x30u);
+}
 #else
 PS2_VU_INLINE void flags(Vu0Regs &r, v4u v, unsigned dest) {
     Reg128 uf;
@@ -928,6 +966,14 @@ PS2_VU_INLINE std::uint32_t vclip_value(const Vu0Regs &r, const Reg128 &s, std::
     const unsigned pos = static_cast<unsigned>(_mm_movemask_ps(_mm_castsi128_ps(_mm_andnot_si128(v, above)))) & 7u;
     const unsigned neg = static_cast<unsigned>(_mm_movemask_ps(_mm_castsi128_ps(_mm_and_si128(v, above)))) & 7u;
     return ((r.clip << 6) | kClipSpread[pos] | (static_cast<std::uint32_t>(kClipSpread[neg]) << 1)) & 0xFFFFFFu;
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    uint32x4_t v;
+    std::memcpy(&v, &s, 16);
+    const uint32x4_t magnitude = vandq_u32(vandq_u32(v, vdupq_n_u32(0x7FFFFFFFu)), vtstq_u32(v, vdupq_n_u32(0x7F800000u)));
+    const std::uint32_t lim = (w & 0x7F800000u) ? (w & 0x7FFFFFFFu) : 0u;
+    const uint32x4_t above = vcgtq_u32(magnitude, vdupq_n_u32(lim));
+    const uint32x4_t bit = vbslq_u32(vcltzq_s32((int32x4_t)v), (uint32x4_t)(v4u){2u, 8u, 32u, 0u}, (uint32x4_t)(v4u){1u, 4u, 16u, 0u});
+    return ((r.clip << 6) | vaddvq_u32(vandq_u32(above, bit))) & 0xFFFFFFu;
 #else
     return clip_value(r, s, w);
 #endif
@@ -1062,6 +1108,8 @@ struct FlagPipeV : FlagPipe {
         const unsigned sign = static_cast<unsigned>(_mm_movemask_ps(_mm_castsi128_ps(x)));
         const unsigned over = static_cast<unsigned>(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_and_si128(x, _mm_set1_epi32(0x7FFFFFFF)), _mm_set1_epi32(0x7FFFFFFF)))));
         return kReverse4[zero] | (static_cast<std::uint32_t>(kReverse4[sign]) << 4) | (static_cast<std::uint32_t>(kReverse4[over]) << 12);
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+        return neon_mac(v);
 #else
         Vu0Regs t{};
         Reg128 u;

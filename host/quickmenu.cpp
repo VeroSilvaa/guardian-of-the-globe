@@ -271,7 +271,13 @@ struct Canvas {
     }
 };
 
-Canvas start(Picture &out, int window_width, int window_height, float w, float h) {
+Canvas start(Picture &out, int window_width, int window_height, float w, float h, bool fill = false) {
+    if (fill) {
+        out.width = window_width, out.height = window_height;
+        out.x = out.y = 0;
+        out.rgba.assign(static_cast<std::size_t>(out.width) * out.height, 0u);
+        return {out, static_cast<float>(window_width) / kScreenW, static_cast<float>(window_height) / kScreenH};
+    }
     const float ky = std::min(static_cast<float>(window_height) / kScreenH, static_cast<float>(window_width) / kScreenW * 480.0f / 448.0f), kx = ky * 448.0f / 480.0f;
     out.width = std::max(1, static_cast<int>(w * kx));
     out.height = std::max(1, static_cast<int>(h * ky));
@@ -291,10 +297,6 @@ void panel(Canvas &c) {
     if (art.frame.empty()) c.rect(kInX, kInY, kInW, kInH, kPanel);
     if (!art.backdrop.empty()) c.image(art.backdrop, 0, 60, 512, 336, kInX - 6, kInY - 6, kInW + 10, kInH + 12, rgba(95, 105, 95, 255));
     else if (!art.frame.empty()) c.rect(kInX - 6, kInY - 6, kInW + 10, kInH + 12, kPanel);
-    if (!art.hero.empty()) {  // the texture ends at its left and lower edge, so it stands in the corner
-        const float s = 0.86f;
-        c.image(art.hero, 0, 0, 290, 256, kInX - 6, in_bottom - 256 * s + 4, 290 * s, 256 * s);
-    }
     if (art.frame.empty()) {
         for (float y : {kInY, in_bottom - 6}) {
             c.rect(kInX, y, kInW, 2, kGreen);
@@ -315,6 +317,26 @@ void panel(Canvas &c) {
     c.image(f, n, n, -n, -n, right - n, bottom - n, n, n);
 }
 
+// The way in, as in the game: a folded frame comes from the left with the hero behind it, then it opens. The way out is the same backwards.
+constexpr float kSlideMs = 300, kUnfoldMs = 130, kFolded = 78;
+
+constexpr float kHeroScale = 0.86f, kHeroX = kInX - 6, kHeroY = kInY + kInH - 256 * kHeroScale + 4, kHeroW = 290 * kHeroScale, kHeroH = 256 * kHeroScale;
+
+// `from` laid over `to`, moved right by dx pixels; the rows from..to of it go to the rows starting at `at`
+void lay(Picture &to, const Picture &from, int dx, int first_row, int rows, int at) {
+    for (int j = 0; j < rows; ++j) {
+        const int fy = first_row + j, ty = at + j;
+        if (fy < 0 || fy >= from.height || ty < 0 || ty >= to.height) continue;
+        const std::uint32_t *f = from.rgba.data() + static_cast<std::size_t>(fy) * from.width;
+        std::uint32_t *t = to.rgba.data() + static_cast<std::size_t>(ty) * to.width;
+        for (int i = std::max(0, -dx); i < from.width && i + dx < to.width; ++i) {
+            const std::uint32_t a = f[i] >> 24;
+            if (a == 255) t[i + dx] = f[i];
+            else if (a) over(t[i + dx], f[i], a);
+        }
+    }
+}
+
 std::string entry_text(Command command, const Values &v, bool armed) {
     const auto say = [&](const char *english, const char *portuguese) { return std::string(v.portuguese ? portuguese : english); };
     const auto on = [&](bool x) { return x ? say("On", "Sim") : say("Off", "N\u00e3o"); };
@@ -323,6 +345,8 @@ std::string entry_text(Command command, const Values &v, bool armed) {
     case Command::save: return say("Quick Save", "Salvar R\u00e1pido");
     case Command::load: return say("Quick Load", "Carregar R\u00e1pido");
     case Command::language: return say("Language: English", "Idioma: Portugu\u00eas (BR)");
+    case Command::fill: return say("Full Screen: ", "Tela Cheia: ") + on(v.fill);
+    case Command::lan_leave: return say("Back", "Voltar");
     case Command::look:
         if (v.scale >= 3) return say("Picture: Native", "Imagem: Original");  // the smoothing has no effect at these sizes
         return v.look ? say("Picture: Enhanced", "Imagem: Melhorada") : say("Picture: Native", "Imagem: Original");
@@ -330,9 +354,10 @@ std::string entry_text(Command command, const Values &v, bool armed) {
         static const char *const names[] = {"1x (480p)", "2x (720p)", "3x (1080p)", "4x (4K)"};
         return say("Resolution: ", "Resolu\u00e7\u00e3o: ") + names[std::clamp(v.scale, 1, 4) - 1];
     }
+    case Command::pictures: return say("FPS Limit: ", "Limite de FPS: ") + (v.pictures == 0 ? say("Unlimited", "Ilimitado") : std::to_string(v.pictures));
     case Command::sharp_2d:
         return say("Text and Menus: ", "Textos e Menus: ") + (v.sharp == 0 ? say("Soft", "Suaves") : v.sharp == 2 ? say("Sharpest", "Bem N\u00edtidos") : say("Sharp", "N\u00edtidos"));
-    case Command::touch: return say("Touch Controls: ", "Controles na Tela: ") + on(v.touch);
+    case Command::touch: return say("Touch Controls: ", "Controles na Tela: ") + (v.touch ? say("Auto", "Auto") : on(false));  // they hide while a controller is connected
     case Command::meter: return say("Performance Meter: ", "Medidor: ") + on(v.meter);
     case Command::buttons: return say("Controller Buttons", "Bot\u00f5es do Controle");
     case Command::update: return say("Update", "Atualizar");
@@ -344,7 +369,8 @@ std::string entry_text(Command command, const Values &v, bool armed) {
 }  // namespace
 
 std::vector<Command> Menu::entries() const {
-    std::vector<Command> list = {Command::resume, Command::save, Command::load, Command::language, Command::look, Command::scale, Command::sharp_2d};
+    if (page_ == Page::lan) return {Command::lan_leave};
+    std::vector<Command> list = {Command::resume, Command::save, Command::load, Command::language, Command::fill, Command::look, Command::scale, Command::pictures, Command::sharp_2d};
     if (touch_device_) list.insert(list.end(), {Command::touch, Command::meter});
     list.push_back(Command::buttons);
     if (touch_device_) list.push_back(Command::update);
@@ -352,18 +378,33 @@ std::vector<Command> Menu::entries() const {
     return list;
 }
 
-int Menu::count() const { return buttons_ ? kButtonRows + 2 : static_cast<int>(entries().size()); }
+int Menu::count() const { return on_buttons_page() ? kButtonRows + 2 : static_cast<int>(entries().size()); }
 
-void Menu::open() {
+void Menu::open(bool lan) {
     open_ = true;
-    buttons_ = capturing_ = armed_ = false;
+    closing_ = capturing_ = armed_ = false;
+    page_ = lan ? Page::lan : Page::settings;
     selected_ = 0;  // always starts on Resume, so a second press of the button that opened it gives the game back
+    moved_ = {};
+}
+
+float Menu::elapsed() const { return moved_ == Clock::time_point{} ? 0.0f : std::chrono::duration<float, std::milli>(Clock::now() - moved_).count(); }
+bool Menu::moving() const { return open_ && elapsed() < kSlideMs + kUnfoldMs; }
+bool Menu::closed() const { return closing_ && elapsed() >= kSlideMs + kUnfoldMs; }
+
+void Menu::start_closing() {
+    const float left = std::max(0.0f, kSlideMs + kUnfoldMs - elapsed());  // closed while still opening: back from where it is
+    closing_ = true;
+    capturing_ = false;
+    moved_ = Clock::now() - std::chrono::duration_cast<Clock::duration>(std::chrono::duration<float, std::milli>(left));
 }
 
 bool Menu::back() {
-    if (!buttons_) return false;
-    buttons_ = capturing_ = armed_ = false;
+    if (!on_buttons_page()) return false;
+    page_ = Page::settings;
+    capturing_ = armed_ = false;
     selected_ = main_selected_;
+    moved_ = Clock::now() - std::chrono::milliseconds(static_cast<int>(kSlideMs));  // another page: the frame opens anew
     return true;
 }
 
@@ -374,7 +415,7 @@ void Menu::move(int delta) {
 }
 
 Command Menu::choose() {
-    if (buttons_) {
+    if (on_buttons_page()) {
         if (selected_ < kButtonRows) {
             capturing_ = true;
             return Command::button_edit;
@@ -389,9 +430,10 @@ Command Menu::choose() {
     const Command c = entries()[selected_];
     if (c == Command::buttons) {
         main_selected_ = selected_;
-        buttons_ = true;
+        page_ = Page::buttons;
         capturing_ = armed_ = false;
         selected_ = 0;
+        moved_ = Clock::now() - std::chrono::milliseconds(static_cast<int>(kSlideMs));
     } else if (c == Command::quit) {
         armed_ = !armed_;  // asks once
         return armed_ ? Command::none : c;
@@ -400,9 +442,9 @@ Command Menu::choose() {
 }
 
 Command Menu::side() const {
-    if (buttons_) return Command::none;
+    if (on_buttons_page()) return Command::none;
     const Command c = entries()[selected_];
-    return c == Command::language || c == Command::look || c == Command::scale || c == Command::sharp_2d || c == Command::touch || c == Command::meter ? c : Command::none;
+    return c == Command::language || c == Command::fill || c == Command::look || c == Command::scale || c == Command::pictures || c == Command::sharp_2d || c == Command::touch || c == Command::meter ? c : Command::none;
 }
 
 bool Menu::select_at(int x, int y) {
@@ -420,25 +462,46 @@ void Menu::draw(int window_width, int window_height, const Values &v, Picture &o
     const auto say = [&](const char *english, const char *portuguese) { return std::string(v.portuguese ? portuguese : english); };
     const gameart::Art &art = gameart::art();
     const bool art_now = art.fonts() && !art.frame.empty();
-    Canvas c = start(out, window_width, window_height, kScreenW, kScreenH);
-    if (base_.width != out.width || base_.height != out.height || base_art_ != art_now || base_.rgba.empty()) {
-        panel(c);
-        base_ = out;
-        base_art_ = art_now;
-    } else {
-        out.rgba = base_.rgba;
+    Canvas c = start(out, window_width, window_height, kScreenW, kScreenH, v.fill);
+    if (whole_.width != out.width || whole_.height != out.height || drawn_art_ != art_now || drawn_cover_ != v.cover) {
+        cover_ = hero_ = frame_ = out;  // (empty pictures of the right size)
+        if (v.cover && !art.backdrop.empty()) Canvas{cover_, c.kx, c.ky}.image(art.backdrop, 0, 60, 512, 336, 0, 0, kScreenW, kScreenH);
+        Canvas framed{frame_, c.kx, c.ky};
+        panel(framed);
+        if (!art.hero.empty()) Canvas{hero_, c.kx, c.ky}.image(art.hero, 0, 0, 290, 256, kHeroX, kHeroY, kHeroW, kHeroH);  // the texture ends at its left and lower edge, so it stands in the corner
+        whole_ = cover_;
+        lay(whole_, frame_, 0, 0, out.height, 0);
+        lay(whole_, hero_, 0, 0, out.height, 0);
+        drawn_art_ = art_now;
+        drawn_cover_ = v.cover;
     }
-    c.text(112, 26, 1.3f, buttons_ ? say("Controller", "Controle") : say("More Settings", "Mais Ajustes"), kWhite, true);
-
+    if (moved_ == Clock::time_point{}) moved_ = Clock::now();
+    const float whole_way = kSlideMs + kUnfoldMs, way = std::clamp(closing_ ? whole_way - elapsed() : elapsed(), 0.0f, whole_way);
+    const bool still = way >= whole_way;
+    out.rgba = still ? whole_.rgba : cover_.rgba;
+    if (!still) {
+        const float slide = std::min(1.0f, way / kSlideMs), unfold = std::max(0.0f, (way - kSlideMs) / kUnfoldMs);
+        const float high = kFolded + (kFrameH + 12 - kFolded) * unfold, top = kFrameY - 6, middle = top + (kFrameH + 12) / 2;
+        const int half = static_cast<int>(high / 2 * c.ky), centre = static_cast<int>(middle * c.ky), dx = static_cast<int>((slide - 1) * kScreenW * c.kx);
+        lay(out, frame_, dx, static_cast<int>(top * c.ky), half, centre - half);
+        lay(out, frame_, dx, static_cast<int>((top + kFrameH + 12) * c.ky) - half, half, centre);
+        const float hero_slide = std::clamp((slide - 0.35f) / 0.65f, 0.0f, 1.0f);  // the hero follows a little later
+        lay(out, hero_, static_cast<int>((hero_slide - 1) * (kHeroX + kHeroW) * c.kx), static_cast<int>(kHeroY * c.ky), static_cast<int>(kHeroH * c.ky) + 1, static_cast<int>(kHeroY * c.ky));
+        entry_h_ = 0;  // nothing to point at yet
+        return;
+    }
+    const bool buttons = on_buttons_page(), lan = page_ == Page::lan;
+    c.text(112, 26, 1.3f, buttons ? say("Controller", "Controle") : lan ? "LAN" : say("More Settings", "Mais Ajustes"), kWhite, true);
     const int n = count();
     const bool hero = !art.hero.empty();
     const float left = hero ? 300.0f : kInX + 10, wide = kInX + kInW - 14 - left, middle = left + wide / 2;
     const float first = kInY + 12, pitch = std::min(34.0f, (kInH - 26) / static_cast<float>(n)), above = first + (kInH - 26 - pitch * static_cast<float>(n)) / 2;
     const std::vector<Command> list = entries();
+    if (lan) c.line(middle, above - 34, 1.2f, say("In Development", "Em Desenvolvimento"), kWhite, wide);
     for (int i = 0; i < n; ++i) {
         const bool lit = i == selected_;
         std::string t;
-        if (!buttons_) t = entry_text(list[i], v, lit && armed_);
+        if (!buttons) t = entry_text(list[i], v, lit && armed_);
         else if (i < kButtonRows && i < static_cast<int>(v.buttons.size()))
             t = v.buttons[i].label + ": " + (lit && capturing_ ? say("Press a button", "Aperte um bot\u00e3o") : v.buttons[i].value);
         else if (i == kButtonRows) t = lit && armed_ ? say("Really Restore?", "Restaurar Mesmo?") : say("Default Buttons", "Bot\u00f5es Padr\u00e3o");
@@ -448,7 +511,7 @@ void Menu::draw(int window_width, int window_height, const Values &v, Picture &o
     }
     const float hint = kInY + kInH + 8;
     if (!v.note.empty()) c.line(kInX + kInW / 2, hint, 0.95f, v.note, kYellow, kInW - 30);
-    else c.line(middle, hint, 1.0f, std::string(1, kCrossIcon) + say(" Select   ", " Escolher   ") + kTriangleIcon + (buttons_ ? say(" Back", " Voltar") : say(" Exit", " Sair")), kWhite, wide);
+    else c.line(middle, hint, 1.0f, std::string(1, kCrossIcon) + say(" Select   ", " Escolher   ") + kTriangleIcon + (buttons ? say(" Back", " Voltar") : say(" Exit", " Sair")), kWhite, wide);
 
     entry_x_ = out.x + static_cast<int>(left * c.kx);
     entry_w_ = static_cast<int>(wide * c.kx);

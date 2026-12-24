@@ -1,6 +1,6 @@
 # LAN para 2 jogadores
 
-Estado: planejado, nada implementado. Decisão: **um host e um cliente, sem terceiro jogador**.
+Estado: o item LAN já está no menu principal e abre uma janela que diz "Em desenvolvimento"; a partida em rede ainda não existe. Decisão: **um host e um cliente, sem terceiro jogador**. Atualização de 24/12/2026: se o coop local com 3 for validado (`COOP-3-jogadores.md`), o LAN passa a aceitar um host e dois clientes.
 
 - Host: jogador 1, porta 0.
 - Cliente: jogador 2, porta 1.
@@ -63,6 +63,10 @@ O fluxo segue a janela COOPERATIVE LAN do projeto `/home/veridiano/Darkwatch-And
 - Se o outro sair ou cair, um aviso aparece sobre o jogo e a sessão termina.
 - Não há senha nem conta. O "login" é o nome mais Criar ou Entrar. O Darkwatch usa o nome do perfil do jogo; aqui o nome fica nas configurações do app, com o modelo do aparelho como valor inicial.
 
+### Depois da sala
+
+Decisão: com os dois na sala, aparecem as janelas normais do jogo, New Game e Continue. Em New Game vem a janela normal de Difficulty. **Quem escolhe é o host; o cliente vê as mesmas telas e espera**, com o aviso "Aguardando o host". Ou seja, o lockstep começa no menu principal e os comandos do cliente não contam até a fase começar.
+
 ### Aparência e navegação
 
 - Fonte do jogo, com o item escolhido em amarelo e os outros em branco, como em New Game.
@@ -103,7 +107,7 @@ As telas do LAN rodam em momentos diferentes em cada aparelho, então nada delas
 3. Busca, conexão e sala de verdade entre PC e emulador.
 4. Iniciar: envio do estado e começo do lockstep (etapa 4 do plano).
 
-Em aberto: idioma dos textos. O jogo está em inglês, e é preciso conferir se a fonte dele tem acentos.
+Idioma: a tradução troca as linhas na lista de desenho, que fica na memória do jogo. Por isso os dois lados precisam usar o mesmo idioma (o do host), ou a soma de verificação diverge.
 
 ## Riscos conhecidos
 

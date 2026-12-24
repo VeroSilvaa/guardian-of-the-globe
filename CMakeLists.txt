@@ -81,6 +81,7 @@ else()
         runtime/src/dispatch.cpp
         runtime/src/system.cpp
         runtime/src/game_menu.cpp
+        runtime/src/coop3.cpp
         runtime/src/kernel.cpp
         runtime/src/hw.cpp
         runtime/src/cop.cpp
@@ -231,7 +232,7 @@ if(EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
         list(APPEND PS2_HW_SOURCES "${PS2_HW_WGSL}" "${PS2_HW_SYNC_WGSL}" "${PS2_CACHE_WGSL}")
     endif()
     if(NOT PS2_PREBUILT)
-        target_sources(ps2runtime PRIVATE runtime/src/gs/gpu/gpu.cpp runtime/src/gs/gpu/tiles.cpp "${PS2_GS_WGSL}" "${PS2_BLIT_WGSL}" ${PS2_HW_SOURCES})
+        target_sources(ps2runtime PRIVATE runtime/src/gs/gpu/gpu.cpp runtime/src/gs/gpu/tiles.cpp runtime/src/gs/gpu/vkcache.cpp "${PS2_GS_WGSL}" "${PS2_BLIT_WGSL}" ${PS2_HW_SOURCES})
     endif()
     target_compile_definitions(ps2runtime ${PS2_API} PS2_GPU)
     if(EMSCRIPTEN)
@@ -247,6 +248,10 @@ if(EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
             target_link_libraries(ps2runtime ${PS2_API} "${PS2_WGPU_DIR}/lib/libwgpu_native.a" android log dl m)
         else()
             target_link_libraries(ps2runtime ${PS2_API} "${PS2_WGPU_DIR}/lib/libwgpu_native.a" dl pthread m)
+        endif()
+        if(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Linux")  # the finished programs are kept on disk (vkcache.cpp)
+            target_compile_definitions(ps2runtime ${PS2_API} PS2_VK_CACHE)
+            target_link_options(ps2runtime ${PS2_API} "-Wl,--wrap=dlsym")
         endif()
         if(APPLE)
             target_link_libraries(ps2runtime ${PS2_API} "-framework Metal" "-framework QuartzCore" "-framework Foundation" "-framework CoreFoundation" "-framework IOKit" "-framework IOSurface" objc)
@@ -640,6 +645,15 @@ if(PS2_GENERATED)
         target_sources(ps2run PRIVATE host/profile_win.cpp)
         target_compile_definitions(ps2run PRIVATE PS2_PROFILE)
         target_link_libraries(ps2run PRIVATE winmm)
+    endif()
+    if(WIN32)
+        # Icone do executavel (app/windows/icone.rc); sem compilador de recursos (alguns cruzados do Linux), sai sem icone.
+        include(CheckLanguage)
+        check_language(RC)
+        if(CMAKE_RC_COMPILER)
+            enable_language(RC)
+            target_sources(ps2run PRIVATE app/windows/icone.rc)
+        endif()
     endif()
     if(WIN32)
         # The main thread of a headless run (and the window thread) get 1 MB on Windows, 8 MB on Linux; the emulation thread's own
