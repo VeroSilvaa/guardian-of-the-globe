@@ -45,7 +45,13 @@ Se parar no emulador: `gotg.sh sincronizar`, depois `compilar`, `instalar` e `ro
 O app não tem tela inicial: o ícone abre o jogo.
 
 - **ISO**: lida direto de `B10/`, na raiz do armazenamento (`gotg.sh iso` já a coloca lá). Na primeira vez o Android pede acesso aos arquivos. Sem a ISO, aparece "ISO não encontrada em B10".
-- **More Settings**: fica em Options, abaixo de Subtitles, e no menu de pausa. O botão MENU da tela abre o mesmo menu, com idioma (inglês ou português), imagem, controles na tela, medidor e botões do controle.
+- **More Settings**: fica em Options, abaixo de Subtitles, e no menu de pausa. O botão MENU da tela abre o mesmo menu, com idioma (inglês ou português), tela cheia, imagem, controles na tela, medidor e botões do controle.
+- **Idioma**: troca no menu principal, entre LAN e Options, ou em More Settings. Vale para menus, dicas, falas e legendas; as vozes continuam em inglês. O que faltar na tabela (`runtime/src/game_text_pt.inc`) sai no registro como `[text] no Portuguese for`.
+- **Dois jogadores**: ligue dois controles; na fase, o segundo aperta Start para entrar.
+- **Versão nova**: ponha o APK novo na pasta `B10`. Ao abrir, o app avisa e deixa pular ou atualizar.
+- **Tela cheia**: estica a imagem 4:3 até preencher a tela.
+- **LAN**: item do menu principal, em desenvolvimento.
+- **Controle**: com um controle ligado ao aparelho, os botões da tela somem sozinhos e voltam quando ele é desligado. Nele, Select + Start abre o More Settings. O emulador não enxerga o controle do PC; `gotg.sh controle` faz a ponte.
 - **Update**: procura em `B10/` um APK mais novo deste app e o entrega ao instalador do Android. Não usa internet, porque o APK contém o jogo traduzido e não pode ser publicado.
 - **Save**: sempre ativo, em `Android/data/io.github.gotg.android/files/saves/ben10.ps2`. As perguntas sobre formatar o cartão e criar o save são respondidas sozinhas. O Android apaga essa pasta quando o app é desinstalado; atualizar não apaga.
 
@@ -74,12 +80,21 @@ Com o "Medidor" ligado em More Settings, um painel aparece sobre o jogo e cada s
 
 "Folga" é o tempo que sobra em cada quadro. Folga perto de zero com menos de 60 fps indica o limite do aparelho. O tempo da GPU só aparece se o driver oferecer marcação de tempo; sem ela o relatório diz "GPU-provavel".
 
+No Samsung A15, em 2x, os trechos leves da primeira fase ficam a 60 fps; as cenas pesadas caem para 50 a 58 e o menu inicial para 20 a 35. Isso é com o "Limite de FPS" em 60 (More Settings). O padrão no Android é Ilimitado; ele e o 30 mantêm a velocidade do jogo e desenham menos imagens (menu inicial a 60, ou ~57 na parte mais pesada). 3x (~22) e 4x (~12) são lentos demais para jogar. "Imagem: Melhorada" também é (16 a 21 fps): use "Imagem: Original".
+Se a imagem tiver algum defeito, o modo de desenho antigo volta com `PS2_GPU_HW=0`.
+
 O desempenho do emulador não prevê o do celular. Use o emulador para corrigir erros e o celular para otimizar.
 
 ## 6. Celular
 
     gotg.sh compilar celular
     gotg.sh instalar
+
+Isto gera a versão limpa, sem depuração. Para usar `depurar` ou `perfil`, compile com `DEPURACAO=true gotg.sh compilar celular`; ela instala por cima da outra, sem perder os saves. O APK contém o jogo: é para o seu aparelho, não para publicar.
+
+### Versões
+- **1.0.0**: 1 ou 2 jogadores no mesmo aparelho, menu em português, traçado pela GPU, limite de FPS e troca de resolução com o jogo aberto. Testada no Samsung A15 em 2x.
+- Próximas atualizações: coop com 3 jogadores e LAN.
 
 ## 7. LAN: 2 jogadores
 

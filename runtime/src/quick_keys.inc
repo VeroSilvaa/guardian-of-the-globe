@@ -280,14 +280,16 @@ struct Recorder {
     std::string buffer;
     fs::path path;
     fs::path state;  // the quick save it began from, empty for the power-on
-    PadSample last[2];
+    PadSample last[3];
     bool first = true;
     std::uint64_t chain = 0;
     std::uint64_t began = 0;
     int unflushed = 0;
+    std::string recorded;          // the time in its header
     std::uint64_t last_frame = 0;  // the newest frame in the file (a quick load changes g_frames before the recording ends)
 };
 Recorder g_rec;
+std::atomic<bool> g_keep_recording{false};  // keep_recording()
 
 void rec_flush() {
     if (!g_rec.file) return;
@@ -334,7 +336,9 @@ void record_start(const fs::path &file, const fs::path &state, CardAt card_at) {
     if (!g_options.disc_path.empty()) g_rec.buffer += "disc " + g_options.disc_path + "\n";
     if (state.empty()) g_rec.buffer += "start power-on frame 0\n";
     else g_rec.buffer += "start state " + os::utf8(state.filename()) + " frame " + std::to_string(g_frames) + "\n";
-    g_rec.buffer += "recorded " + stamp() + "\n";
+    g_rec.recorded = stamp();
+    g_keep_recording = false;
+    g_rec.buffer += "recorded " + g_rec.recorded + "\n";
     if (g_options.rtc_epoch) g_rec.buffer += "rtc " + std::to_string(g_options.rtc_epoch) + "\n";
     g_rec.buffer += "pace " + std::to_string(kernel::pace_every()) + "\n";  // refreshes per picture (ps2/pace.hpp); a replay holds the game the same way
     const char *card_line = "card none\n";
@@ -382,7 +386,7 @@ void replay_end(int status, const std::string &why) {
 }
 
 // the pad states of this frame (system.cpp, latch_pads)
-void pads_hook(PadSample (&pads)[2], unsigned &apply) {
+void pads_hook(PadSample (&pads)[3], unsigned &apply) {
     if (g_rep.active) {
         if (g_rep.finished) return;
         if (g_rep.first) {
@@ -404,9 +408,9 @@ void pads_hook(PadSample (&pads)[2], unsigned &apply) {
         return;
     }
     if (!g_rec.file) return;
-    if (g_rec.first) apply = 3;  // the first frame gives the game the whole state, whatever the state it was loaded from held
+    if (g_rec.first) apply = 7;  // the first frame gives the game the whole state, whatever the state it was loaded from held
     char line[96];
-    for (int p = 0; p < 2; ++p) {
+    for (int p = 0; p < (coop3::on() ? 3 : 2); ++p) {
         if (!g_rec.first && pads[p] == g_rec.last[p]) continue;
         g_rec.last[p] = pads[p];
         const PadSample &s = pads[p];
@@ -418,6 +422,7 @@ void pads_hook(PadSample (&pads)[2], unsigned &apply) {
 }
 
 bool replaying() { return g_rep.active && !g_rep.finished; }
+bool recording() { return g_rec.file && !g_options.record_path.empty(); }  // asked for with --record; the one of every run for reports does not count
 
 void frame_check() {
     if (g_rep.active) {
@@ -501,16 +506,36 @@ void record_run_start() {
     record_start(states_dir() / ("run_" + stamp() + "_" + frame_text() + ".inputs"), os::path(g_options.load_state_path), CardAt::own);
 }
 
+// The recordings kept under a name of their own ("<state>.<when it began>.inputs"): the newest few, each has a copy of the memory card (8 MB) beside it.
+void prune_kept() {
+    constexpr std::size_t kKept = 6;
+    std::vector<std::pair<std::string, fs::path>> found;  // by the time in the name
+    std::error_code error;
+    for (fs::directory_iterator it(states_dir(), error), end; !error && it != end; it.increment(error)) {
+        const std::string name = os::utf8(it->path().filename());
+        const std::size_t at = name.find(".state.2");
+        if (at != std::string::npos && name.size() > 7 && name.compare(name.size() - 7, 7, ".inputs") == 0) found.emplace_back(name.substr(at + 7), it->path());
+    }
+    std::sort(found.begin(), found.end());
+    for (std::size_t i = 0; i + kKept < found.size(); ++i) {
+        fs::remove(found[i].second, error);
+        fs::remove(with_suffix(found[i].second, ".ps2"), error);
+    }
+}
+
 // A recording belongs to a state: <state>.inputs. The one before it (the attempt that ended with a quick load) is kept as <state>.prev.inputs.
 void record_for_state(const fs::path &state_file, CardAt card_at) {
     if (!g_options.auto_record || !g_options.record_path.empty()) return;
     record_stop();
     std::error_code error;
     const fs::path file = with_suffix(state_file, ".inputs");
+    // one with a slow place in it (host/perfmon.cpp) gets a name of its own
+    const std::string before = g_keep_recording && g_rec.path == file ? "." + g_rec.recorded + ".inputs" : ".prev.inputs";
     if (fs::exists(file, error)) {
-        fs::rename(file, with_suffix(state_file, ".prev.inputs"), error);
+        fs::rename(file, with_suffix(state_file, before.c_str()), error);
         worker().drain(10000);  // the card copy of that recording may still be on its way
-        fs::rename(with_suffix(file, ".ps2"), with_suffix(state_file, ".prev.inputs.ps2"), error);
+        fs::rename(with_suffix(file, ".ps2"), with_suffix(state_file, (before + ".ps2").c_str()), error);
+        prune_kept();
     }
     record_start(file, state_file, card_at);
 }
@@ -546,6 +571,11 @@ void prune() {
         fs::remove(with_suffix(all[i], ".prev.inputs"), error);
         fs::remove(with_suffix(all[i], ".inputs.ps2"), error);
         fs::remove(with_suffix(all[i], ".prev.inputs.ps2"), error);
+        const std::string own = os::utf8(all[i].filename()) + ".";  // the recordings kept under a name of their own
+        std::vector<fs::path> kept;
+        for (fs::directory_iterator it(states_dir(), error), end; !error && it != end; it.increment(error))
+            if (os::utf8(it->path().filename()).compare(0, own.size(), own) == 0) kept.push_back(it->path());
+        for (const fs::path &p : kept) fs::remove(p, error);
     }
     for (fs::directory_iterator it(states_dir(), error), end; !error && it != end; it.increment(error)) {
         const std::string name = os::utf8(it->path().filename());
@@ -1029,7 +1059,7 @@ bool replay_begin() {
         char name[200];
         int port = 0;
         if (std::strncmp(line, "ps2-inputs 1", 12) == 0) magic = true;
-        else if (std::sscanf(line, "p%d %llu %x %u %u %u %u %u %u %u", &port, &frame, &buttons, &a0, &a1, &a2, &a3, &l2, &r2, &conn) == 10 && (port == 1 || port == 2)) {
+        else if (std::sscanf(line, "p%d %llu %x %u %u %u %u %u %u %u", &port, &frame, &buttons, &a0, &a1, &a2, &a3, &l2, &r2, &conn) == 10 && port >= 1 && port <= 3) {
             PadSample s;
             s.buttons = static_cast<std::uint16_t>(buttons);
             s.axes[0] = static_cast<std::uint8_t>(a0);
@@ -1120,4 +1150,6 @@ std::string quick_newest_state() {
     return all.empty() ? std::string() : os::utf8(all.back());
 }
 
+std::string recording_name() { return quick::g_rec.file ? os::utf8(quick::g_rec.path.filename()) + " " + quick::g_rec.recorded : std::string(); }
+void keep_recording() { quick::g_keep_recording = true; }
 std::string quick_folder(const char *kind) { return os::utf8(quick::base_dir() / kind); }

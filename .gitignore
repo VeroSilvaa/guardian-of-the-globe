@@ -1,4 +1,6 @@
 /games/
+# The folder the player puts the ISO in (docs/FORK-WINDOWS.md)
+/game/
 *.iso
 *.chd
 *.cso

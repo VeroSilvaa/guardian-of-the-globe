@@ -24,9 +24,10 @@ android {
         minSdk option('minApi', '29').toInteger()
         targetSdk 35
         versionCode((System.currentTimeMillis() / 60000L) as int)   // cresce a cada compilacao: "Atualizar" instala o maior
-        versionName '1.0.1-android1'
+        versionName '1.0.0'
         buildConfigField 'String', 'JOGO', "\"${game}\""
         buildConfigField 'String', 'PROGRAMA', "\"${boot}\""
+        buildConfigField 'boolean', 'TESTES', option('testes', 'false')   // le B10/teste.txt (Trials.java); fora das versoes normais
         ndk { abiFilters(*abis) }
         externalNativeBuild {
             cmake {

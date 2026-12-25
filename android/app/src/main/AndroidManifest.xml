@@ -23,9 +23,6 @@
         android:label="@string/app_name"
         android:theme="@style/Tema">
 
-        <!-- simpleperf e perfetto pelo adb tambem na versao release -->
-        <profileable android:shell="true" />
-
         <activity
             android:name=".StartActivity"
             android:exported="true"
@@ -36,6 +33,13 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name=".UpdateActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:theme="@style/Inicio"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode" />
 
         <!-- Processo proprio: cada partida comeca do zero, e um travamento do jogo nao afeta a proxima.
              exported: o gotg.sh abre o jogo direto pelo adb; so quem tem a permissao DUMP (o adb) consegue. -->

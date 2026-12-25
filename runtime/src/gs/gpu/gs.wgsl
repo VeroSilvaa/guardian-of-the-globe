@@ -30,6 +30,19 @@ override EXPLICIT_FMA: bool = false;
 // HAS_MIP = true (built in the background, used by the batches that carry a mipmap table). With false every use below folds away.
 override HAS_MIP: bool = false;
 
+// What every shape of a batch has in common, for the draw programs made for one kind of batch (special.hpp): the uses below fold to these
+// values and the rest of the program falls away. The defaults say nothing is known, which is the program that draws everything.
+override KNOWN_FLAGS: u32 = 0u;  // the F_ bits whose value is in FLAGS
+override FLAGS: u32 = 0u;
+override KNOWN_MODES: u32 = 0u;  // the same for the setup's mode bits
+override MODES: u32 = 0u;
+override ONLY_TPSM: u32 = 0xFFu;  // the format of the texture, the palette and the frame; 0xFF: read it from the setup
+override ONLY_CPSM: u32 = 0xFFu;
+override ONLY_FPSM: u32 = 0xFFu;
+override ONLY_DEC: u32 = 0u;      // 1: no decoded texture, 2: always one, at its own size
+override ONLY_KIND: u32 = 0xFFu;  // 0: triangles, 1: sprites
+override NO_SNAPSHOT: bool = false;
+
 // Where a*b+c is fused into one rounding differs between shader compilers: FXC and the graphics drivers fuse their own way and
 // Microsoft's DXC another, which moved a colour or a texel position by the last bit on a few pixels (docs/speed.md, section DXC).
 // With EXPLICIT_FMA the sums below are written as fma() in the order the other compilers' pictures show (checked by the memory
@@ -574,43 +587,13 @@ fn display(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
+// A setup is where its words start in `data`; each field is read where it is used. Held as fifty values for the whole walk of a tile it did not
+// fit the registers of phone chips (Mali), which then kept it in memory for every pixel. `level` is the mip level the texture fields stand for.
 struct Setup {
+    at: u32,
     flags: u32,
-    fbp: u32,
-    fbw: u32,
-    fpsm: u32,
-    fbmsk: u32,
-    zbp: u32,
-    zpsm: u32,
     modes: u32,
-    aref: u32,
-    fix: u32,
-    scax0: i32,
-    scax1: i32,
-    scay0: i32,
-    scay1: i32,
-    tbp: u32,
-    tbw: u32,
-    tpsm: u32,
-    tw: u32,
-    th: u32,
-    cpsm: u32,
-    csa: u32,
-    minu: u32,
-    maxu: u32,
-    minv: u32,
-    maxv: u32,
-    ta0: u32,
-    ta1: u32,
-    fogcol: u32,
-    clut: u32,
-    zmax: u32,
-    dec: u32,
-    tf: Fmt,
-    ff: Fmt,
-    zf: Fmt,
-    // Mipmapping (make_mip in gpu.cpp, docs/mipmap.md): 0 when the texture is sampled as before, else TEX1's fields; `mip_at` is where the
-    // setup's table entry starts (word 0 is `mip`, words 1 to 6 the base pointer and buffer width of levels 1 to 6).
+    level: u32,
     mip: u32,
     mip_at: u32,
 }
@@ -633,52 +616,158 @@ const F_BILINEAR: u32 = 16384u;
 const F_AEM: u32 = 32768u;
 
 fn load_setup(at: u32) -> Setup {
-    var s: Setup;
-    s.flags = data[at];
-    s.fbp = data[at + 1u];
-    s.fbw = data[at + 2u];
-    s.fpsm = data[at + 3u];
-    s.fbmsk = data[at + 4u];
-    s.zbp = data[at + 5u];
-    s.zpsm = data[at + 6u];
-    s.modes = data[at + 7u];
-    s.aref = data[at + 8u];
-    s.fix = data[at + 9u];
-    s.scax0 = i32(data[at + 10u] & 0xFFFFu);
-    s.scax1 = i32(data[at + 10u] >> 16u);
-    s.scay0 = i32(data[at + 11u] & 0xFFFFu);
-    s.scay1 = i32(data[at + 11u] >> 16u);
-    s.tbp = data[at + 12u];
-    s.tbw = data[at + 13u];
-    s.tpsm = data[at + 14u];
-    s.tw = data[at + 15u] & 0xFFu;
-    s.th = data[at + 15u] >> 8u;
-    s.cpsm = data[at + 16u];
-    s.csa = data[at + 17u];
-    s.minu = data[at + 18u] & 0xFFFFu;
-    s.maxu = data[at + 18u] >> 16u;
-    s.minv = data[at + 19u] & 0xFFFFu;
-    s.maxv = data[at + 19u] >> 16u;
-    s.ta0 = data[at + 20u] & 0xFFu;
-    s.ta1 = (data[at + 20u] >> 8u) & 0xFFu;
-    s.fogcol = data[at + 21u];
-    s.clut = data[at + 22u];
-    s.zmax = data[at + 23u];
-    s.dec = data[at + 24u];
-    s.tf = fmt_at(at + 25u);
-    s.ff = fmt_at(at + 30u);
-    s.zf = fmt_at(at + 35u);
-    s.mip = 0u;
-    s.mip_at = 0u;
-    return s;
+    return Setup(at, data[at], data[at + 7u], 0u, 0u, 0u);
+}
+
+fn s_fpsm(s: Setup) -> u32 {
+    if (ONLY_FPSM != 0xFFu) {
+        return ONLY_FPSM;
+    }
+    return data[s.at + 3u];
+}
+
+fn s_fbmsk(s: Setup) -> u32 {
+    return data[s.at + 4u];
+}
+
+fn s_aref(s: Setup) -> u32 {
+    return data[s.at + 8u];
+}
+
+fn s_fix(s: Setup) -> u32 {
+    return data[s.at + 9u];
+}
+
+fn s_scax0(s: Setup) -> i32 {
+    return i32(data[s.at + 10u] & 0xFFFFu);
+}
+
+fn s_scax1(s: Setup) -> i32 {
+    return i32(data[s.at + 10u] >> 16u);
+}
+
+fn s_scay0(s: Setup) -> i32 {
+    return i32(data[s.at + 11u] & 0xFFFFu);
+}
+
+fn s_scay1(s: Setup) -> i32 {
+    return i32(data[s.at + 11u] >> 16u);
+}
+
+fn s_tpsm(s: Setup) -> u32 {
+    if (ONLY_TPSM != 0xFFu) {
+        return ONLY_TPSM;
+    }
+    return data[s.at + 14u];
+}
+
+fn s_cpsm(s: Setup) -> u32 {
+    if (ONLY_CPSM != 0xFFu) {
+        return ONLY_CPSM;
+    }
+    return data[s.at + 16u];
+}
+
+fn s_csa(s: Setup) -> u32 {
+    return data[s.at + 17u];
+}
+
+fn s_ta0(s: Setup) -> u32 {
+    return (data[s.at + 20u] & 0xFFu);
+}
+
+fn s_ta1(s: Setup) -> u32 {
+    return ((data[s.at + 20u] >> 8u) & 0xFFu);
+}
+
+fn s_fogcol(s: Setup) -> u32 {
+    return data[s.at + 21u];
+}
+
+fn s_clut(s: Setup) -> u32 {
+    return data[s.at + 22u];
+}
+
+fn s_zmax(s: Setup) -> u32 {
+    return data[s.at + 23u];
+}
+
+fn s_minu(s: Setup) -> u32 {
+    return (data[s.at + 18u] & 0xFFFFu) >> select(0u, s.level, HAS_MIP);
+}
+
+fn s_maxu(s: Setup) -> u32 {
+    return (data[s.at + 18u] >> 16u) >> select(0u, s.level, HAS_MIP);
+}
+
+fn s_minv(s: Setup) -> u32 {
+    return (data[s.at + 19u] & 0xFFFFu) >> select(0u, s.level, HAS_MIP);
+}
+
+fn s_maxv(s: Setup) -> u32 {
+    return (data[s.at + 19u] >> 16u) >> select(0u, s.level, HAS_MIP);
+}
+
+fn s_tw(s: Setup) -> u32 {
+    let v = data[s.at + 15u] & 0xFFu;
+    if (HAS_MIP && s.level != 0u) {
+        return select(0u, v - s.level, v > s.level);
+    }
+    return v;
+}
+
+fn s_th(s: Setup) -> u32 {
+    let v = data[s.at + 15u] >> 8u;
+    if (HAS_MIP && s.level != 0u) {
+        return select(0u, v - s.level, v > s.level);
+    }
+    return v;
+}
+
+fn s_dec(s: Setup) -> u32 {
+    if (HAS_MIP && s.level != 0u) {
+        return 0xFFFFFFFFu;
+    }
+    if (ONLY_DEC == 1u) {
+        return 0xFFFFFFFFu;
+    }
+    if (ONLY_DEC == 2u) {
+        return data[s.at + 24u] & 0x0FFFFFFFu;
+    }
+    return data[s.at + 24u];
+}
+
+fn s_tf(s: Setup) -> Fmt {
+    var f = fmt_at(s.at + 25u);
+    if (HAS_MIP && s.level != 0u) {
+        let w = data[s.mip_at + s.level];
+        f.base = (w & 0x3FFFu) * 256u;
+        f.per_row = max(1u, (((w >> 14u) & 0x3Fu) * 64u) >> (f.bits & 15u));
+    }
+    return f;
+}
+
+fn s_ff(s: Setup) -> Fmt {
+    return fmt_at(s.at + 30u);
+}
+
+fn s_zf(s: Setup) -> Fmt {
+    return fmt_at(s.at + 35u);
 }
 
 fn has(s: Setup, f: u32) -> bool {
+    if ((KNOWN_FLAGS & f) == f) {
+        return (FLAGS & f) != 0u;
+    }
     return (s.flags & f) != 0u;
 }
 
 fn mode(s: Setup, shift: u32, bits: u32) -> u32 {
-    return (s.modes >> shift) & ((1u << bits) - 1u);
+    let mask = ((1u << bits) - 1u) << shift;
+    if ((KNOWN_MODES & mask) == mask) {
+        return (MODES & mask) >> shift;
+    }
+    return (s.modes & mask) >> shift;
 }
 
 fn clamp255(v: i32) -> i32 {
@@ -689,9 +778,9 @@ fn expand16(c: u32, s: Setup) -> u32 {
     let r = (c & 0x1Fu) << 3u;
     let g = ((c >> 5u) & 0x1Fu) << 3u;
     let b = ((c >> 10u) & 0x1Fu) << 3u;
-    var a = s.ta0;
+    var a = s_ta0(s);
     if ((c & 0x8000u) != 0u) {
-        a = s.ta1;
+        a = s_ta1(s);
     } else if (has(s, F_AEM) && (c & 0x7FFFu) == 0u) {
         a = 0u;
     }
@@ -716,11 +805,11 @@ fn wrap_coord(v: i32, size: i32, m: u32, mn: u32, mx: u32) -> i32 {
 }
 
 fn texel_x(s: Setup, xi: i32) -> u32 {
-    return u32(wrap_coord(xi, 1 << s.tw, mode(s, 24u, 2u), s.minu, s.maxu));
+    return u32(wrap_coord(xi, 1 << s_tw(s), mode(s, 24u, 2u), s_minu(s), s_maxu(s)));
 }
 
 fn texel_y(s: Setup, yi: i32) -> u32 {
-    return u32(wrap_coord(yi, 1 << s.th, mode(s, 26u, 2u), s.minv, s.maxv));
+    return u32(wrap_coord(yi, 1 << s_th(s), mode(s, 26u, 2u), s_minv(s), s_maxv(s)));
 }
 
 var<private> snapshot_lo: u32 = 0u;
@@ -741,7 +830,7 @@ var<private> snapshot_inv: f32 = 1.0;
 // Whether graphics memory word `word` is in the batch's snapshot: inside its range and within one of its runs. The remainder by the stride
 // comes from a float quotient that is at most one off for these numbers (word counts below 2^24), then put right: exactly what % gives.
 fn in_snapshot(word: u32) -> bool {
-    if (word < snapshot_lo || word >= snapshot_hi) {
+    if (NO_SNAPSHOT || word < snapshot_lo || word >= snapshot_hi) {
         return false;
     }
     if (snapshot_run >= snapshot_stride) {
@@ -811,11 +900,11 @@ fn sample_scaled(s: Setup, uin: f32, vin: f32) -> u32 {
 }
 
 fn texel_x_hd(s: Setup, xi: i32, hd_shift: u32) -> u32 {
-    return u32(wrap_coord(xi, 1 << (s.tw + hd_shift), mode(s, 24u, 2u), s.minu << hd_shift, ((s.maxu + 1u) << hd_shift) - 1u));
+    return u32(wrap_coord(xi, 1 << (s_tw(s) + hd_shift), mode(s, 24u, 2u), s_minu(s) << hd_shift, ((s_maxu(s) + 1u) << hd_shift) - 1u));
 }
 
 fn texel_y_hd(s: Setup, yi: i32, hd_shift: u32) -> u32 {
-    return u32(wrap_coord(yi, 1 << (s.th + hd_shift), mode(s, 26u, 2u), s.minv << hd_shift, ((s.maxv + 1u) << hd_shift) - 1u));
+    return u32(wrap_coord(yi, 1 << (s_th(s) + hd_shift), mode(s, 26u, 2u), s_minv(s) << hd_shift, ((s_maxv(s) + 1u) << hd_shift) - 1u));
 }
 
 fn fetch(s: Setup, xi: i32, yi: i32, k: u32) -> u32 {
@@ -823,23 +912,23 @@ fn fetch(s: Setup, xi: i32, yi: i32, k: u32) -> u32 {
 }
 
 fn fetch_at(s: Setup, x: u32, y: u32, k: u32) -> u32 {
-    if (s.dec != 0xFFFFFFFFu) {
+    if (s_dec(s) != 0xFFFFFFFFu) {
         // plan_decodes (gpu.cpp) gives a decoded texture only to a setup whose clamp or repeat region lies inside it, so x and y stay inside the
         // texture; the bound keeps the index inside the buffer in any case (in place of wgpu's run-time check, PS2_GPU_TRUSTED)
-        let hd_shift = (s.dec >> 28u) & 7u;
-        let dec_base = s.dec & 0x0FFFFFFFu;
-        return decoded[min(dec_base + (y << (s.tw + hd_shift)) + x, arrayLength(&decoded) - 1u)];
+        let hd_shift = (s_dec(s) >> 28u) & 7u;
+        let dec_base = s_dec(s) & 0x0FFFFFFFu;
+        return decoded[min(dec_base + (y << (s_tw(s) + hd_shift)) + x, arrayLength(&decoded) - 1u)];
     }
-    return convert(s, load_texel(addr(s.tf, x, y), k));
+    return convert(s, load_texel(addr(s_tf(s), x, y), k));
 }
 
 fn convert(s: Setup, raw: u32) -> u32 {
-    switch s.tpsm {
+    switch s_tpsm(s) {
         case 0x00u, 0x30u {
             return raw;
         }
         case 0x01u, 0x31u {
-            var a = s.ta0;
+            var a = s_ta0(s);
             if (has(s, F_AEM) && (raw & 0xFFFFFFu) == 0u) {
                 a = 0u;
             }
@@ -849,15 +938,15 @@ fn convert(s: Setup, raw: u32) -> u32 {
             return expand16(raw, s);
         }
         case 0x13u, 0x1Bu {
-            let e = clut[s.clut * CLUT_ENTRIES + (raw & 255u)];
-            if (s.cpsm == PSMCT32 || s.cpsm == PSMCT24) {
+            let e = clut[s_clut(s) * CLUT_ENTRIES + (raw & 255u)];
+            if (s_cpsm(s) == PSMCT32 || s_cpsm(s) == PSMCT24) {
                 return e;
             }
             return expand16(e, s);
         }
         case 0x14u, 0x24u, 0x2Cu {
-            let e = clut[s.clut * CLUT_ENTRIES + (((s.csa & 15u) * 16u + (raw & 15u)) & 511u)];
-            if (s.cpsm == PSMCT32 || s.cpsm == PSMCT24) {
+            let e = clut[s_clut(s) * CLUT_ENTRIES + (((s_csa(s) & 15u) * 16u + (raw & 15u)) & 511u)];
+            if (s_cpsm(s) == PSMCT32 || s_cpsm(s) == PSMCT24) {
                 return e;
             }
             return expand16(e, s);
@@ -884,7 +973,7 @@ fn tap32(s: Setup, page: u32, n: u32, k: u32) -> u32 {
     } else {
         raw = atomicLoad(&vram[word * SCALE * SCALE + k]);
     }
-    return convert(s, raw & s.tf.mask);
+    return convert(s, raw & s_tf(s).mask);
 }
 
 // The 2D art of a game (text, icons, menus) is mostly sprites that map one texel to one pixel at the PS2's resolution. Upscaled,
@@ -923,8 +1012,8 @@ fn sample(s: Setup, uin: f32, vin: f32, k: u32) -> u32 {
     if (rt_copy) {
         return sample_scaled(s, uin, vin);
     }
-    if (s.dec != 0xFFFFFFFFu) {
-        let hd_shift = (s.dec >> 28u) & 7u;
+    if (s_dec(s) != 0xFFFFFFFFu) {
+        let hd_shift = (s_dec(s) >> 28u) & 7u;
         if (hd_shift > 0u) {
             let scale_f = f32(1u << hd_shift);
             let uhd = uin * scale_f;
@@ -963,12 +1052,12 @@ fn sample(s: Setup, uin: f32, vin: f32, k: u32) -> u32 {
     let xb = texel_x(s, x0 + 1);
     let ya = texel_y(s, y0);
     let yb = texel_y(s, y0 + 1);
-    if (s.dec == 0xFFFFFFFFu && s.tpsm <= 1u) {
+    if (s_dec(s) == 0xFFFFFFFFu && s_tpsm(s) <= 1u) {
         // 32-bit colour: the page position and the position inside the page are separate sums of the x and the y part
-        let pxa = (xa >> 6u) * 8192u + s.tf.base;
-        let pxb = (xb >> 6u) * 8192u + s.tf.base;
-        let pya = (ya >> 5u) * s.tf.per_row * 8192u;
-        let pyb = (yb >> 5u) * s.tf.per_row * 8192u;
+        let pxa = (xa >> 6u) * 8192u + s_tf(s).base;
+        let pxb = (xb >> 6u) * 8192u + s_tf(s).base;
+        let pya = (ya >> 5u) * s_tf(s).per_row * 8192u;
+        let pyb = (yb >> 5u) * s_tf(s).per_row * 8192u;
         let nxa = spread_x(xa);
         let nxb = spread_x(xb);
         let nya = spread_y(ya);
@@ -982,20 +1071,7 @@ fn sample(s: Setup, uin: f32, vin: f32, k: u32) -> u32 {
 // (TW and TH shifted by the level, at least one texel), the region of the clamp modes 2 and 3 shifted the same way, never the decoded copy.
 fn level_setup(s: Setup, n: u32) -> Setup {
     var l = s;
-    let w = data[s.mip_at + n];
-    let bp = w & 0x3FFFu;
-    let bw = (w >> 14u) & 0x3Fu;
-    l.tbp = bp;
-    l.tbw = bw;
-    l.tf.base = bp * 256u;
-    l.tf.per_row = max(1u, (bw * 64u) >> (s.tf.bits & 15u));
-    l.tw = select(0u, s.tw - n, s.tw > n);
-    l.th = select(0u, s.th - n, s.th > n);
-    l.minu = s.minu >> n;
-    l.maxu = s.maxu >> n;
-    l.minv = s.minv >> n;
-    l.maxv = s.maxv >> n;
-    l.dec = 0xFFFFFFFFu;
+    l.level = n;
     return l;
 }
 
@@ -1077,7 +1153,7 @@ fn blend4(c00: u32, c10: u32, c01: u32, c11: u32, fx: f32, fy: f32) -> u32 {
 
 fn read_frame(s: Setup, l: Loc, k: u32) -> u32 {
     let raw = load_at(l, k);
-    switch s.fpsm {
+    switch s_fpsm(s) {
         case 0x01u {
             return raw | 0x80000000u;
         }
@@ -1103,7 +1179,7 @@ fn pack16(v: u32) -> u32 {
 }
 
 fn write_frame(s: Setup, l: Loc, k: u32, c: u32, mask: u32) {
-    switch s.fpsm {
+    switch s_fpsm(s) {
         case 0x02u, 0x0Au {
             let old = load_at(l, k);
             var m16 = pack16(mask);
@@ -1152,7 +1228,7 @@ var<private> pix_fl: Loc;
 var<private> pix_zl: Loc;
 
 fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
-    if (x < s.scax0 || x > s.scax1 || y < s.scay0 || y > s.scay1) {
+    if (x < s_scax0(s) || x > s_scax1(s) || y < s_scay0(s) || y > s_scay1(s)) {
         return;
     }
     let scanmsk = mode(s, 28u, 2u);
@@ -1164,7 +1240,7 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
     }
     let ux = u32(x);
     let uy = u32(y);
-    let z = min(at.z, s.zmax);
+    let z = min(at.z, s_zmax(s));
     let fl = pix_fl;
     var zl = Loc(0u, 0u, 0u);
 
@@ -1186,7 +1262,7 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
         }
         zl = pix_zl;
         if (ztst != 1u) {
-            let old = load_at(zl, k) & s.zmax;
+            let old = load_at(zl, k) & s_zmax(s);
             if ((ztst == 2u && z < old) || (ztst == 3u && z <= old)) {
                 return;
             }
@@ -1213,8 +1289,8 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
             }
             nu = at.s / q;
             nv = at.t / q;
-            u = nu * f32(1u << s.tw);
-            v = nv * f32(1u << s.th);
+            u = nu * f32(1u << s_tw(s));
+            v = nv * f32(1u << s_th(s));
         }
         // One level (two when *_MIPMAP_LINEAR blends): without mipmap words that is level 0 with the setup as it is, as before.
         var base = s;
@@ -1240,8 +1316,8 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
                     lu = u / f32(1u << n);
                     lv = v / f32(1u << n);
                 } else {
-                    lu = nu * f32(1u << l.tw);
-                    lv = nv * f32(1u << l.th);
+                    lu = nu * f32(1u << s_tw(l));
+                    lv = nv * f32(1u << s_th(l));
                 }
             }
             let c = sample(l, lu, lv, k);
@@ -1293,9 +1369,9 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
     }
     if (has(s, F_FGE)) {
         let f = i32(at.f);
-        let fr = i32(s.fogcol & 0xFFu);
-        let fg = i32((s.fogcol >> 8u) & 0xFFu);
-        let fb = i32((s.fogcol >> 16u) & 0xFFu);
+        let fr = i32(s_fogcol(s) & 0xFFu);
+        let fg = i32((s_fogcol(s) >> 8u) & 0xFFu);
+        let fb = i32((s_fogcol(s) >> 16u) & 0xFFu);
         r = (f * r + (255 - f) * fr) >> 8u;
         g = (f * g + (255 - f) * fg) >> 8u;
         b = (f * b + (255 - f) * fb) >> 8u;
@@ -1315,22 +1391,22 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
                 ok = true;
             }
             case 2u {
-                ok = av < s.aref;
+                ok = av < s_aref(s);
             }
             case 3u {
-                ok = av <= s.aref;
+                ok = av <= s_aref(s);
             }
             case 4u {
-                ok = av == s.aref;
+                ok = av == s_aref(s);
             }
             case 5u {
-                ok = av >= s.aref;
+                ok = av >= s_aref(s);
             }
             case 6u {
-                ok = av > s.aref;
+                ok = av > s_aref(s);
             }
             default {
-                ok = av != s.aref;
+                ok = av != s_aref(s);
             }
         }
         if (!ok) {
@@ -1365,7 +1441,7 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
             let bb = mode(s, 14u, 2u);
             let bc = mode(s, 16u, 2u);
             let bd = mode(s, 18u, 2u);
-            var cc = i32(s.fix);
+            var cc = i32(s_fix(s));
             if (bc == 0u) {
                 cc = a;
             } else if (bc == 1u) {
@@ -1407,7 +1483,7 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
         if (has(s, F_FBA)) {
             out_a = out_a | 0x80u;
         }
-        var mask = s.fbmsk;
+        var mask = s_fbmsk(s);
         if (!write_alpha) {
             mask = mask | 0xFF000000u;
         }
@@ -1451,7 +1527,7 @@ fn edge_in(w: f32, inclusive: u32) -> bool {
 fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
     rt_copy = false;
     // word 1: the kind of shape in the low byte, bit 8 when the texture is an upscaled picture the GS drew (gpu.cpp, kUpscaledSource)
-    let kind = data[p + 1u] & 0xFFu;
+    let kind = select(data[p + 1u] & 0xFFu, ONLY_KIND, ONLY_KIND != 0xFFu);
     upscaled_source = (data[p + 1u] & 0x100u) != 0u;
     var at: Attr;
     sharp_sprite = false;
@@ -1550,8 +1626,8 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
                 if (q == 0.0) {
                     q = 1.0;
                 }
-                du = du / q * f32(1u << s.tw);
-                dv = dv / q * f32(1u << s.th);
+                du = du / q * f32(1u << s_tw(s));
+                dv = dv / q * f32(1u << s_th(s));
             }
             // one texel to one pixel at the PS2's resolution (within 2 %): 2D art drawn at its own size
             sharp_sprite = SHARP != 0u && SCALE > 1u && abs(abs(du) - abs(dx)) <= abs(dx) * 0.02 && abs(abs(dv) - abs(dy)) <= abs(dy) * 0.02;
@@ -1562,14 +1638,14 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
             let centre = select(0.0, 0.5 / f32(SCALE) - 0.5, SCALE > 1u);
             var ux = px + centre;
             var uy = py + centre;
-            let is_hd_override = s.dec != 0xFFFFFFFFu && ((s.dec >> 28u) & 7u) > 0u;
-            let direct = s.tpsm == 0x00u || s.tpsm == 0x01u || s.tpsm == 0x02u || s.tpsm == 0x0Au || s.tpsm >= 0x30u;
+            let is_hd_override = s_dec(s) != 0xFFFFFFFFu && ((s_dec(s) >> 28u) & 7u) > 0u;
+            let direct = s_tpsm(s) == 0x00u || s_tpsm(s) == 0x01u || s_tpsm(s) == 0x02u || s_tpsm(s) == 0x0Au || s_tpsm(s) >= 0x30u;
             // (a bilinear read of an upscaled picture is exact one to one by itself: snapped, all its samples would read the same spot)
             let point = has(s, F_TME) && !is_hd_override && (!has(s, F_BILINEAR) || (direct && !upscaled_source)) && !mip_levels(s);
             let near_x = abs(abs(du) - abs(dx)) <= abs(dx) * 0.05;
             let near_y = abs(abs(dv) - abs(dy)) <= abs(dy) * 0.05;
             let exact = abs(du) >= abs(dx) * 0.999 && abs(dv) >= abs(dy) * 0.999;
-            rt_copy = SCALE > 1u && has(s, F_TME) && direct && s.dec == 0xFFFFFFFFu && near_x && near_y && !exact;
+            rt_copy = SCALE > 1u && has(s, F_TME) && direct && s_dec(s) == 0xFFFFFFFFu && near_x && near_y && !exact;
             if (point && abs(du) >= abs(dx) * 0.999) {
                 ux = f32(x);
             }
@@ -1665,9 +1741,9 @@ fn decode(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let s = load_setup(prm(0u));
-    let x = i & ((1u << s.tw) - 1u);
-    let y = i >> s.tw;
-    decoded[prm(1u) + i] = convert(s, load_at(addr(s.tf, x, y), 0u));
+    let x = i & ((1u << s_tw(s)) - 1u);
+    let y = i >> s_tw(s);
+    decoded[prm(1u) + i] = convert(s, load_at(addr(s_tf(s), x, y), 0u));
 }
 
 @compute @workgroup_size(64)
@@ -1727,6 +1803,11 @@ fn raster(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) l
     for (var i = 0u; i < count; i = i + 1u) {
         let h = first + i;
         let p = prims + ((data[lists + (h >> 1u)] >> ((h & 1u) * 16u)) & 0xFFFFu) * PRIM_WORDS;
+        let lo = data[p + 2u];
+        let hi = data[p + 3u];
+        if (x < i32(lo & 0xFFFFu) || y < i32(lo >> 16u) || x > i32(hi & 0xFFFFu) || y > i32(hi >> 16u)) {
+            continue;
+        }
         let si = data[p];
         if (si != last_setup) {
             s = load_setup(setups + si * SETUP_WORDS);
@@ -1734,14 +1815,9 @@ fn raster(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) l
                 s.mip_at = mips + si * MIP_WORDS;
                 s.mip = data[s.mip_at];
             }
-            pix_fl = addr(s.ff, u32(x), u32(y));
-            pix_zl = addr(s.zf, u32(x), u32(y));
+            pix_fl = addr(s_ff(s), u32(x), u32(y));
+            pix_zl = addr(s_zf(s), u32(x), u32(y));
             last_setup = si;
-        }
-        let lo = data[p + 2u];
-        let hi = data[p + 3u];
-        if (x < i32(lo & 0xFFFFu) || y < i32(lo >> 16u) || x > i32(hi & 0xFFFFu) || y > i32(hi >> 16u)) {
-            continue;
         }
         shade_at(p, s, x, y, k, px, py);
     }

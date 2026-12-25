@@ -17,6 +17,8 @@
 
 #if defined(__SSE4_1__)
 #include <immintrin.h>
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 
 namespace ps2::vif {
@@ -312,6 +314,61 @@ void unpack_fast(std::uint8_t *mem, std::uint32_t mask, std::uint32_t addr, std:
         }
     }
     if constexpr (Mode >= 2) _mm_storeu_si128(reinterpret_cast<__m128i *>(row_regs), row);
+}
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+// The same with NEON; it too reads exactly the bytes of the element.
+template <std::uint32_t Bits, std::uint32_t Components, bool Usn>
+__attribute__((always_inline)) inline uint32x4_t unpack_element(const std::uint8_t *p) {
+    if constexpr (Components == 1) {
+        if constexpr (Bits == 32) {
+            std::uint32_t a;
+            std::memcpy(&a, p, 4);
+            return vdupq_n_u32(a);
+        } else if constexpr (Bits == 16) {
+            std::uint16_t h;
+            std::memcpy(&h, p, 2);
+            return vdupq_n_u32(Usn ? h : static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int16_t>(h))));
+        } else {
+            return vdupq_n_u32(Usn ? p[0] : static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int8_t>(p[0]))));
+        }
+    } else if constexpr (Bits == 32) {
+        if constexpr (Components == 4) return vreinterpretq_u32_u8(vld1q_u8(p));
+        const uint32x2_t low = vreinterpret_u32_u8(vld1_u8(p));
+        if constexpr (Components == 2) return vcombine_u32(low, low);
+        std::uint32_t c;
+        std::memcpy(&c, p + 8, 4);
+        return vcombine_u32(low, vset_lane_u32(c, vdup_n_u32(0), 0));
+    } else {
+        std::uint64_t a = 0;
+        std::memcpy(&a, p, Components * Bits / 8);
+        uint32x4_t wide;
+        if constexpr (Bits == 16) {
+            wide = Usn ? vmovl_u16(vcreate_u16(a)) : vreinterpretq_u32_s32(vmovl_s16(vcreate_s16(a)));
+        } else {
+            wide = Usn ? vmovl_u16(vget_low_u16(vmovl_u8(vcreate_u8(a)))) : vreinterpretq_u32_s32(vmovl_s16(vget_low_s16(vmovl_s8(vcreate_s8(a)))));
+        }
+        if constexpr (Components == 2) return vcombine_u32(vget_low_u32(wide), vget_low_u32(wide));
+        else return wide;
+    }
+}
+
+template <std::uint32_t Bits, std::uint32_t Components, bool Usn, std::uint32_t Mode>
+void unpack_fast(std::uint8_t *mem, std::uint32_t mask, std::uint32_t addr, std::uint32_t wl, std::uint32_t skip, const std::uint8_t *bytes, std::uint32_t num, std::uint32_t *row_regs) {
+    constexpr std::size_t stride = static_cast<std::size_t>(Components) * Bits / 8;
+    uint32x4_t row = vld1q_u32(row_regs);
+    std::uint32_t cycle = 0;
+    for (std::uint32_t n = 0; n < num; ++n) {
+        uint32x4_t v = unpack_element<Bits, Components, Usn>(bytes + n * stride);
+        if constexpr (Mode == 1 || Mode == 2) v = vaddq_u32(v, row);
+        if constexpr (Mode >= 2) row = v;
+        vst1q_u8(mem + static_cast<std::size_t>(addr & mask) * 16, vreinterpretq_u8_u32(v));
+        ++addr;
+        if (++cycle >= wl) {
+            addr += skip;
+            cycle = 0;
+        }
+    }
+    if constexpr (Mode >= 2) vst1q_u32(row_regs, row);
 }
 #else
 template <std::uint32_t Bits, std::uint32_t Components, bool Usn, std::uint32_t Mode>

@@ -161,6 +161,8 @@ std::string with_look(const std::string &file_text, int look) { return with_line
 
 std::string with_scale(const std::string &file_text, int scale) { return with_line(file_text, "scale", "scale = " + std::to_string(scale)); }
 
+std::string with_pictures(const std::string &file_text, int limit) { return with_line(file_text, "pictures", "pictures = " + (limit ? std::to_string(limit) : std::string("auto"))); }
+
 const char *sharp_2d_word(int sharp) {
     static const char *const kWords[] = {"soft", "sharp", "sharpest"};
     return kWords[sharp >= 0 && sharp <= 2 ? sharp : 1];
@@ -169,6 +171,8 @@ const char *sharp_2d_word(int sharp) {
 std::string with_sharp_2d(const std::string &file_text, int sharp) { return with_line(file_text, "sharp2d", std::string("sharp_2d = ") + sharp_2d_word(sharp)); }
 
 std::string with_language(const std::string &file_text, bool portuguese) { return with_line(file_text, "language", std::string("language = ") + (portuguese ? "portuguese" : "english")); }
+
+std::string with_full_screen(const std::string &file_text, bool on) { return with_line(file_text, "fullscreen", std::string("full_screen = ") + (on ? "on" : "off")); }
 
 bool is_reserved(int input) {
     return input == SDL_SCANCODE_F1 || input == SDL_SCANCODE_F2 || input == SDL_SCANCODE_F3 || input == SDL_SCANCODE_F4 || input == SDL_SCANCODE_F6 || input == SDL_SCANCODE_F5 || input == SDL_SCANCODE_F8 || input == SDL_SCANCODE_F9 || input == SDL_SCANCODE_F11;
@@ -285,6 +289,13 @@ void parse(const std::string &text, Config &config, std::vector<std::string> &pr
             else bad("scale is 1, 2, 3 or 4, ignored");
             continue;
         }
+        if (name == "pictures") {
+            const std::string v = squash(value);
+            if (v == "60" || v == "30") config.pictures = std::stoi(v);
+            else if (v == "auto") config.pictures = 0;
+            else bad("pictures is 60, 30 or auto, ignored");
+            continue;
+        }
         if (name == "sharp2d") {
             const std::string v = squash(value);
             int found = -1;
@@ -292,6 +303,12 @@ void parse(const std::string &text, Config &config, std::vector<std::string> &pr
                 if (v == squash(sharp_2d_word(i)) || v == std::to_string(i)) found = i;
             if (found < 0) bad("sharp_2d is soft, sharp or sharpest, ignored");
             else config.sharp_2d = found;
+            continue;
+        }
+        if (name == "fullscreen") {
+            const std::string v = squash(value);
+            if (v == "on" || v == "off") config.full_screen = v == "on";
+            else bad("full_screen is on or off, ignored");
             continue;
         }
         if (name == "language") {
@@ -399,6 +416,10 @@ std::string default_file_text() {
         "\n# The inner resolution: 1, 2, 3 or 4 times the console's (sharper, and more work for the graphics chip). Used when the game\n"
         "# starts; the quick menu (F1) writes it here. The environment variable PS2_SCALE, when it is set, wins over this line.\n"
         "# scale = 1\n"
+        "\n# How many pictures a second are drawn, at the game's normal speed: 60, 30 (less work for the graphics chip) or auto (up to 60,\n"
+        "# and some are left out when the chip falls behind). The quick menu writes it here. PS2_PICTURES wins over this line.\n"
+        "# Without the line: auto on Android, 60 elsewhere.\n"
+        "# pictures = 60\n"
         "\n# Text, icons and menus drawn at the console's own size, when the inner resolution is above 1: soft (plain bilinear, as\n"
         "# before), sharp (the default: each texel keeps its colour, its edges stay smooth) or sharpest. Used when the game starts;\n"
         "# the quick menu (F1) writes it here. PS2_SHARP_2D (0, 1, 2), when it is set, wins over this line.\n"

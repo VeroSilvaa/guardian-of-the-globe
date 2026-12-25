@@ -258,6 +258,8 @@ PS2_VU4 u32x4 lanes(unsigned dest) {
 PS2_VU4 unsigned tops(u32x4 m) {
 #if defined(__SSE2__) && (defined(__x86_64__) || defined(__i386__))
     return static_cast<unsigned>(__builtin_ia32_movmskps((f32x4)m));
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    return __builtin_reduce_add((m >> 31) << u32x4{0u, 1u, 2u, 3u});  // one ADDV; an OR across has no instruction there
 #else
     return __builtin_reduce_or((m >> 31) << u32x4{0u, 1u, 2u, 3u});
 #endif

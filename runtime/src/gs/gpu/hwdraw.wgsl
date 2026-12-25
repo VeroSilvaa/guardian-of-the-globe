@@ -32,16 +32,22 @@ struct VOut {
 @group(0) @binding(5) var<storage, read> clut: array<u32>;  // the palettes, 512 entries per slot
 @group(0) @binding(6) var src_tex: texture_2d<f32>;  // the picture another target holds, when a shape's texture IS that picture (setup word 41 bit 0)
 
+@group(0) @binding(7) var atlas: texture_2d<u32>;  // textures already converted to 32-bit colour, side by side (setup word 41 bit 2; word 24: x | y << 16)
+@group(0) @binding(8) var atlas_sampler: sampler;
+
 override ALPHA_ONLY: bool = false;  // the draw that writes only the alpha channel (raw alpha), for shapes that blend with their alpha as the factor
 override PROBE: u32 = 0u;  // PS2_GPU_HW_PROBE (measuring aid, wrong picture): 1 = nearest sampling only
 override DIRECT: bool = false;  // textures are read from graphics memory here instead of from `decoded`
-override BMODE: u32 = 0u;  // 0 the card blends the colour as it is, 1 the colour is moved down by whole levels (rounding), 2 / 3 the colour is the product floor / ceil(Cs * C)
+override BMODE: u32 = 0u;  // 0 the card blends the colour as it is, 1 the colour is moved down by whole levels (rounding), 2 / 3 the colour is the product floor / ceil(Cs * C), 4 the colour is what the factor C has over 1.0
 override BFAC: u32 = 0u;  // the chip's factor C: 0 the shape's alpha, 1 FIX (setup word 9); both count 0x80 as 1.0 and may be larger
 override BINV: bool = false;  // BMODE 1: the card's factor for the colour is one minus the blend factor
 override RND: f32 = 0.0;  // BMODE 1: the shift, in levels of the result (PS2_GPU_HW_ROUND, 0 = off)
 override DEPTH_ONLY: bool = false;  // the second draw of a shape whose depth write depends on its alpha test: depth only, discards what failed
 
+override SCALE: u32 = 1u;  // samples per console pixel each way, in the pictures and in graphics memory
+
 const STRIDE: u32 = 48u;
+const ATLAS = vec2<f32>(4096.0, 2048.0);  // kAtlasW, kAtlasH in hwdraw.cpp
 const F_TME: u32 = 2u;
 const F_FGE: u32 = 4u;
 const F_FST: u32 = 16u;
@@ -52,10 +58,36 @@ const F_AEM: u32 = 32768u;
 const F_FBA: u32 = 4096u;
 const CLUT_ENTRIES: u32 = 512u;
 
+// What every shape of a batch has in common (special.hpp, as in gs.wgsl): the questions below fold to these answers and the paths not taken fall away,
+// the `discard` of the alpha test with them. The defaults say nothing is known.
+override KNOWN_FLAGS: u32 = 0u;
+override FLAGS: u32 = 0u;
+override KNOWN_MODES: u32 = 0u;
+override MODES: u32 = 0u;
+override ONLY_TPSM: u32 = 0xFFu;
+override ONLY_CPSM: u32 = 0xFFu;
+override ONLY_SRC: u32 = 0u;  // where the textures are: 1 all in memory, 2 all pictures of another target, 3 all decoded, 4 all pictures with memory past their edge, 0 not known
+
+fn has(flags: u32, f: u32) -> bool {
+    if ((KNOWN_FLAGS & f) == f) {
+        return (FLAGS & f) != 0u;
+    }
+    return (flags & f) != 0u;
+}
+
+fn field(modes: u32, shift: u32, bits: u32) -> u32 {
+    let mask = ((1u << bits) - 1u) << shift;
+    if ((KNOWN_MODES & mask) == mask) {
+        return (MODES & mask) >> shift;
+    }
+    return (modes & mask) >> shift;
+}
+
 @vertex
 fn vs(v: VIn) -> VOut {
     var o: VOut;
-    o.pos = vec4<f32>((v.pos.x + 0.5) / view.x * 2.0 - 1.0, 1.0 - (v.pos.y + 0.5) / view.y * 2.0, v.z, 1.0);
+    let half = 0.5 / f32(SCALE);  // sample i of pixel x stands at x + i / SCALE
+    o.pos = vec4<f32>((v.pos.x + half) / view.x * 2.0 - 1.0, 1.0 - (v.pos.y + half) / view.y * 2.0, v.z, 1.0);
     o.col = v.col;
     o.st = v.st;
     o.fog = v.fog;
@@ -78,6 +110,13 @@ fn wrap_coord(v: i32, size: i32, m: u32, mn: u32, mx: u32) -> i32 {
             return i32((u32(v) & mn) | mx);
         }
     }
+}
+
+// wrap_coord for a position in samples: the texel wraps, the sample in it stays
+fn wrap_sample(v: i32, size: i32, m: u32, mn: u32, mx: u32) -> u32 {
+    let n = i32(SCALE);
+    let texel = select(v / n, (v - n + 1) / n, v < 0);
+    return u32(wrap_coord(texel, size, m, mn, mx) * n + (v - texel * n));
 }
 
 fn unpack(c: u32) -> vec4<f32> {
@@ -116,8 +155,14 @@ struct Tex {
 fn load_tex(b: u32) -> Tex {
     var t: Tex;
     t.tf = Fmt(setups[b + 25u], setups[b + 26u], setups[b + 27u], setups[b + 28u], setups[b + 29u]);
-    t.tpsm = setups[b + 14u];
-    t.cpsm = setups[b + 16u];
+    t.tpsm = ONLY_TPSM;
+    if (ONLY_TPSM == 0xFFu) {
+        t.tpsm = setups[b + 14u];
+    }
+    t.cpsm = ONLY_CPSM;
+    if (ONLY_CPSM == 0xFFu) {
+        t.cpsm = setups[b + 16u];
+    }
     t.csa = setups[b + 17u];
     t.cbase = setups[b + 22u] * CLUT_ENTRIES;
     if (t.tpsm == 0x14u || t.tpsm == 0x24u || t.tpsm == 0x2Cu) {
@@ -125,7 +170,7 @@ fn load_tex(b: u32) -> Tex {
     }
     t.ta0 = setups[b + 20u] & 0xFFu;
     t.ta1 = (setups[b + 20u] >> 8u) & 0xFFu;
-    t.aem = (setups[b] & F_AEM) != 0u;
+    t.aem = has(setups[b], F_AEM);
     return t;
 }
 
@@ -148,13 +193,15 @@ fn axis_y(t: Tex, y: u32) -> Axis {
 }
 
 // the raw texel (palette index, 16-bit colour or 32-bit colour) at one position, no branches, so the four taps of a bilinear sample can be in flight together
+var<private> sub_sample: u32 = 0u;  // which of a pixel's samples raw_axes reads (textures: the first)
+
 fn raw_axes(t: Tex, ax: Axis, ay: Axis) -> u32 {
     let f = t.tf;
     let n = tables[f.table + ay.lo + ax.lo];
     let nbit = (f.bits >> 10u) & 1u;
     let a = ax.page + ay.page + (n >> nbit);
     let shift = (f.bits >> 11u) + (a & ((f.bits >> 8u) & 3u)) * 8u + (n & nbit) * 4u;
-    return (vram[(a & 0x3FFFFFu) >> 2u] >> shift) & f.mask;
+    return (vram[((a & 0x3FFFFFu) >> 2u) * SCALE * SCALE + sub_sample] >> shift) & f.mask;
 }
 
 // A texel of a picture the card holds (hw.cpp: same base address, same width, a format whose texel can be rebuilt from the four channels). The channels are
@@ -181,7 +228,16 @@ fn target_raw(t: Tex, x: i32, y: i32) -> u32 {
 
 // edge_mem (setup word 41 bit 1): a texel past the picture's edge is read from graphics memory (the card path made sure memory is current there), not clamped to the edge
 fn target_texel(t: Tex, x: u32, y: u32, edge_mem: bool) -> vec4<f32> {
+    if (!edge_mem && t.tpsm == 0x00u) {  // 32-bit colour from a 32-bit picture: the four channels are the texel
+        return floor(textureLoad(src_tex, vec2<i32>(i32(x), i32(y)), 0) * 255.0 + vec4<f32>(0.5));
+    }
     let d = textureDimensions(src_tex);
+    if (SCALE > 1u) {  // x, y: samples
+        if (edge_mem && (x >= d.x || y >= d.y)) {
+            return texel_axes(t, axis_x(t, x / SCALE), axis_y(t, y / SCALE));
+        }
+        return unpack(convert(t, target_raw(t, i32(x), i32(y))));
+    }
     if (edge_mem && (x >= d.x || y >= d.y)) {
         return texel_axes(t, axis_x(t, x), axis_y(t, y));
     }
@@ -270,7 +326,17 @@ struct Shaded {
     awrite: f32,
 }
 
+// A filtered sample this close to the middle of a texel is that texel: the other three weigh less than half a level together (2 * 255 / 1024), which the rounding drops.
+// A picture copied to one of the same size, as the game does with the whole screen, is all such samples.
+fn on_texel(part: vec2<f32>) -> bool {
+    let off = abs(part - vec2<f32>(0.5));
+    return max(off.x, off.y) < 1.0 / 1024.0;
+}
+
 fn shade(in: VOut) -> Shaded {
+    if (PROBE == 5u) {  // measuring aid (wrong picture): no shading at all, what is left is the cost of the triangles, the depth test and the blending
+        return Shaded(vec3<f32>(0.5), 0.5, 0.5, 1.0);
+    }
     if (DEPTH_ONLY && PROBE == 3u) {  // measuring aid (wrong picture): the depth draw does nothing, so what is left is the cost of the triangles themselves
         var none: Shaded;
         return none;
@@ -282,12 +348,12 @@ fn shade(in: VOut) -> Shaded {
     var g = i32(in.col.y + 0.001);
     var bl = i32(in.col.z + 0.001);
     var a = i32(in.col.w + 0.001);
-    if ((flags & F_TME) != 0u && PROBE != 4u) {  // PROBE 4 (wrong picture): no texture at all, the cost of the rest
+    if (has(flags, F_TME) && PROBE != 4u) {  // PROBE 4 (wrong picture): no texture at all, the cost of the rest
         let tw = setups[b + 15u] & 0xFFu;
         let th = setups[b + 15u] >> 8u;
         var u: f32;
         var vv: f32;
-        if ((flags & F_FST) != 0u) {
+        if (has(flags, F_FST)) {
             u = in.st.x / 16.0;
             vv = in.st.y / 16.0;
         } else {
@@ -299,8 +365,8 @@ fn shade(in: VOut) -> Shaded {
             vv = in.st.y / q * f32(1u << th);
         }
         let dec = setups[b + 24u];
-        let mu = (modes >> 24u) & 3u;
-        let mv = (modes >> 26u) & 3u;
+        let mu = field(modes, 24u, 2u);
+        let mv = field(modes, 26u, 2u);
         let minu = setups[b + 18u] & 0xFFFFu;
         let maxu = setups[b + 18u] >> 16u;
         let minv = setups[b + 19u] & 0xFFFFu;
@@ -308,17 +374,40 @@ fn shade(in: VOut) -> Shaded {
         let sw = i32(1u << tw);
         let sh = i32(1u << th);
         var tex: Tex;
-        if (DIRECT) {
+        if (DIRECT && ONLY_SRC != 3u) {
             tex = load_tex(b);
         }
-        let from_target = DIRECT && (setups[b + 41u] & 1u) != 0u;
-        let edge_mem = (setups[b + 41u] & 2u) != 0u;
+        let from_target = DIRECT && (ONLY_SRC == 2u || ONLY_SRC == 4u || (ONLY_SRC == 0u && (setups[b + 41u] & 1u) != 0u));
+        let from_atlas = DIRECT && (ONLY_SRC == 3u || (ONLY_SRC == 0u && (setups[b + 41u] & 4u) != 0u));
+        let place = vec2<u32>(dec & 0xFFFFu, dec >> 16u);
+        let edge_mem = ONLY_SRC == 4u || (ONLY_SRC == 0u && (setups[b + 41u] & 2u) != 0u);
         var t: vec4<f32>;
-        if ((flags & F_BILINEAR) == 0u || PROBE == 1u) {
+        if (PROBE == 6u && from_atlas || PROBE == 7u && from_target || PROBE == 8u && !from_atlas && !from_target) {  // measuring aids (wrong picture): one source of texels left out
+            t = vec4<f32>(fract(u), fract(vv), 0.5, 1.0) * 128.0;
+        } else if (SCALE > 1u && from_target) {  // a picture keeps its samples: read, and filtered, between them
+            let us = u * f32(SCALE);
+            let vs = vv * f32(SCALE);
+            if (!has(flags, F_BILINEAR) || PROBE == 1u || on_texel(fract(vec2<f32>(us, vs)))) {
+                t = target_texel(tex, wrap_sample(i32(floor(us)), sw, mu, minu, maxu), wrap_sample(i32(floor(vs)), sh, mv, minv, maxv), edge_mem);
+            } else {
+                let x0 = i32(floor(us - 0.5));
+                let y0 = i32(floor(vs - 0.5));
+                let xa = wrap_sample(x0, sw, mu, minu, maxu);
+                let xb = wrap_sample(x0 + 1, sw, mu, minu, maxu);
+                let ya = wrap_sample(y0, sh, mv, minv, maxv);
+                let yb = wrap_sample(y0 + 1, sh, mv, minv, maxv);
+                let fx = us - 0.5 - f32(x0);
+                let top = mix(target_texel(tex, xa, ya, edge_mem), target_texel(tex, xb, ya, edge_mem), fx);
+                let bottom = mix(target_texel(tex, xa, yb, edge_mem), target_texel(tex, xb, yb, edge_mem), fx);
+                t = floor(clamp(mix(top, bottom, vs - 0.5 - f32(y0)) + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(255.0)));
+            }
+        } else if (!has(flags, F_BILINEAR) || PROBE == 1u) {
             let x = u32(wrap_coord(i32(floor(u)), sw, mu, minu, maxu));
             let y = u32(wrap_coord(i32(floor(vv)), sh, mv, minv, maxv));
             if (from_target) {
                 t = target_texel(tex, x, y, edge_mem);
+            } else if (from_atlas) {
+                t = unpack(textureLoad(atlas, place + vec2<u32>(x, y), 0).x);
             } else if (DIRECT) {
                 t = texel_axes(tex, axis_x(tex, x), axis_y(tex, y));
             } else {
@@ -344,6 +433,18 @@ fn shade(in: VOut) -> Shaded {
                 t10 = target_texel(tex, xb, ya, edge_mem);
                 t01 = target_texel(tex, xa, yb, edge_mem);
                 t11 = target_texel(tex, xb, yb, edge_mem);
+            } else if (from_atlas) {
+                var c: vec4<u32>;  // the four texels in the order textureGather gives them: (a, b), (b, b), (b, a), (a, a)
+                if (xb == xa + 1u && yb == ya + 1u) {
+                    c = textureGather(0, atlas, atlas_sampler, (vec2<f32>(place + vec2<u32>(xb, yb))) / ATLAS);
+                } else {
+                    c = vec4<u32>(textureLoad(atlas, place + vec2<u32>(xa, yb), 0).x, textureLoad(atlas, place + vec2<u32>(xb, yb), 0).x,
+                                  textureLoad(atlas, place + vec2<u32>(xb, ya), 0).x, textureLoad(atlas, place + vec2<u32>(xa, ya), 0).x);
+                }
+                t00 = unpack(c.w);
+                t10 = unpack(c.z);
+                t01 = unpack(c.x);
+                t11 = unpack(c.y);
             } else if (DIRECT) {
                 let axa = axis_x(tex, xa);
                 let axb = axis_x(tex, xb);
@@ -368,8 +469,8 @@ fn shade(in: VOut) -> Shaded {
         let tg = i32(t.y);
         let tb = i32(t.z);
         let ta = i32(t.w);
-        let tcc = (flags & F_TCC) != 0u;
-        switch ((modes >> 20u) & 3u) {
+        let tcc = has(flags, F_TCC);
+        switch (field(modes, 20u, 2u)) {
             case 0u {
                 r = clamp((tr * r) >> 7u, 0, 255);
                 g = clamp((tg * g) >> 7u, 0, 255);
@@ -404,7 +505,7 @@ fn shade(in: VOut) -> Shaded {
             }
         }
     }
-    if ((flags & F_FGE) != 0u) {
+    if (has(flags, F_FGE)) {
         let f = i32(in.fog + 0.001);
         let fc = setups[b + 21u];
         r = (f * r + (255 - f) * i32(fc & 0xFFu)) >> 8u;
@@ -412,11 +513,11 @@ fn shade(in: VOut) -> Shaded {
         bl = (f * bl + (255 - f) * i32((fc >> 16u) & 0xFFu)) >> 8u;
     }
     var keep_alpha = false;
-    if ((flags & F_ATE) != 0u) {
+    if (has(flags, F_ATE)) {
         let av = u32(a);
         let aref = setups[b + 8u];
         var ok = false;
-        switch (modes & 7u) {
+        switch (field(modes, 0u, 3u)) {
             case 0u {
                 ok = false;
             }
@@ -444,21 +545,21 @@ fn shade(in: VOut) -> Shaded {
         }
         // what a failed test does is the chip's AFAIL: 0 keep (nothing written), 1 frame only, 2 depth only, 3 colour only.
         // The first draw (colour) drops the pixel for 0 and 2; the depth-only draw drops it for everything but 2.
-        let fail = (modes >> 4u) & 3u;
+        let fail = field(modes, 4u, 2u);
         if (!ok && fail == 3u) {
             keep_alpha = true;
         }
-        if (!ok) {
+        if (!ok && PROBE != 9u) {  // 9: nothing is dropped
             if (DEPTH_ONLY) {
                 if (fail != 2u) {
-                    discard;
+                    discard;  //DROP
                 }
             } else if (ALPHA_ONLY) {
                 if (fail != 1u) {
-                    discard;
+                    discard;  //DROP
                 }
-            } else if (fail == 0u || (fail == 2u && (modes & 7u) != 0u)) {  // (a test that never passes with "depth only on failure" is one draw with the colour mask off: classify() in hwdraw.cpp, the depth must be written)
-                discard;
+            } else if (fail == 0u || (fail == 2u && (field(modes, 0u, 3u)) != 0u)) {  // (a test that never passes with "depth only on failure" is one draw with the colour mask off: classify() in hwdraw.cpp, the depth must be written)
+                discard;  //DROP
             }
         }
     }
@@ -467,7 +568,10 @@ fn shade(in: VOut) -> Shaded {
     s.factor = f32(min(a, 128)) / 128.0;
     if (BMODE != 0u) {
         let cf = select(a, i32(setups[b + 9u]), BFAC == 1u);  // the chip's factor, 0x80 = 1.0
-        if (BMODE >= 2u) {
+        if (BMODE == 4u) {
+            // The target times C, which may be up to 2 where the card's factors end at 1.0: this colour is what C has over 1.0, and the card adds target * colour to target * min(C, 1.0).
+            levels = vec3<f32>(f32(clamp(cf - 128, 0, 127)) * 255.0 / 128.0);
+        } else if (BMODE >= 2u) {
             // The forms Cs * C added to or taken from the target: the product is computed here as the chip does ((Cs * C) >> 7, taken from below or above) and the card only
             // adds it (its factors are one), so nothing is rounded by the card. A product over 255 saturates the same way in the card.
             let m = vec3<i32>(r & 255, g & 255, bl & 255) * cf + vec3<i32>(select(0, 127, BMODE == 3u));
@@ -483,7 +587,7 @@ fn shade(in: VOut) -> Shaded {
         }
     }
     s.rgb = levels / 255.0;
-    s.alpha = f32((a & 255) | select(0, 128, (flags & F_FBA) != 0u)) / 255.0;  // FBA forces the stored alpha's top bit
+    s.alpha = f32((a & 255) | select(0, 128, has(flags, F_FBA))) / 255.0;  // FBA forces the stored alpha's top bit
     s.awrite = select(1.0, 0.0, keep_alpha);
     return s;
 }
@@ -493,7 +597,7 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     // the output alpha: the card's blend factor when the draw blends with the shape's alpha (the chip counts 0x80 as 1.0), else the alpha itself
     let s = shade(in);
     var out_a = s.alpha;
-    if ((setups[in.si * STRIDE + 40u] & 1u) != 0u && !ALPHA_ONLY) {
+    if (PROBE != 5u && (setups[in.si * STRIDE + 40u] & 1u) != 0u && !ALPHA_ONLY) {
         out_a = s.factor;
     }
     return vec4<f32>(s.rgb, out_a);
@@ -532,6 +636,8 @@ fn fs_load_z(@builtin(position) pos: vec4<f32>) -> @builtin(frag_depth) f32 {
     let b = u32(view.z + 0.5) * STRIDE;
     var t: Tex;
     t.tf = Fmt(setups[b + 35u], setups[b + 36u], setups[b + 37u], setups[b + 38u], setups[b + 39u]);
-    let raw = raw_axes(t, axis_x(t, u32(pos.x)), axis_y(t, u32(pos.y)));
+    let p = vec2<u32>(pos.xy);
+    sub_sample = (p.y % SCALE) * SCALE + p.x % SCALE;
+    let raw = raw_axes(t, axis_x(t, p.x / SCALE), axis_y(t, p.y / SCALE));
     return f32(raw & 0xFFFFFFu) / 16777216.0;
 }

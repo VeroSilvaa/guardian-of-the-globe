@@ -558,6 +558,53 @@ private:
         return counts == 1 ? x : 0u;
     }
 
+    // A waiting loop: the branch at i goes back to t over loads and simple arithmetic only, and every register the loop writes is written anew in each turn before
+    // the loop reads it. Its turns then all do the same until something outside changes the memory it reads, and that happens only in preempt() (interrupts, the
+    // other processors). So the turns left until the budget runs out are done at once: the budget keeps what they would have left of it, and the loop goes on
+    // from there as before. Holds only where every address is plain memory (a hardware register can change or act when it is read), which is asked at run time.
+    // Forward branches out of the loop are allowed (they were not taken in the turn that got here). Returns the statement, or nothing when the loop is anything else.
+    std::string wait_skip(const Insn &i, const Insn &ds) {
+        const std::uint32_t t = i.branch_target(), a = i.pc;
+        if (wait_off_ || relocatable_ || t >= a || a - t > 64u || !in_unit(t) || !have_label(t)) return "";
+        std::uint32_t written = 0, live_in = 0;
+        std::vector<std::pair<std::uint32_t, std::int32_t>> loads;
+        const auto reads = [&](std::uint32_t r) { if (r && !(written >> r & 1u)) live_in |= 1u << r; };
+        const auto writes = [&](std::uint32_t r) { if (r) written |= 1u << r; };
+        for (std::uint32_t p = t; p <= a + 4u; p += 4u) {
+            if (!p_.is_code(p) || (p != t && labels_.count(p)) || options_.probes.count(p) || options_.toggles.count(p)) return "";
+            const Insn s = p == a ? i : p == a + 4u ? ds : at(p);
+            if (s.word == 0u) continue;
+            switch (s.op) {
+            case Lb: case Lbu: case Lh: case Lhu: case Lw: case Lwu: case Ld:
+                loads.emplace_back(s.rs(), s.simm());
+                reads(s.rs()), writes(s.rt());
+                break;
+            case Addiu: case Daddiu: case Andi: case Ori: case Xori: case Slti: case Sltiu:
+                reads(s.rs()), writes(s.rt());
+                break;
+            case Lui: writes(s.rt()); break;
+            case Sll: case Srl: case Sra: reads(s.rt()), writes(s.rd()); break;
+            case Addu: case Subu: case Daddu: case Dsubu: case And: case Or: case Xor: case Nor: case Slt: case Sltu:
+                reads(s.rs()), reads(s.rt()), writes(s.rd());
+                break;
+            case Beq: case Bne: case Blez: case Bgtz: case Bltz: case Bgez:
+                if (p == a + 4u || (p != a && s.branch_target() <= a + 4u)) return "";
+                reads(s.rs());
+                if (s.op == Beq || s.op == Bne) reads(s.rt());
+                break;
+            default: return "";
+            }
+        }
+        if (loads.empty() || (live_in & written)) return "";
+        const std::uint32_t turn = (a + 8u - t) / 4u;
+        std::string plain;
+        for (const auto &[base, offset] : loads) {
+            if (written >> base & 1u) return "";  // its address is not in a register any more at the branch
+            plain += std::format(" && {} + {}u < kRamSize", w(base), static_cast<std::uint32_t>(offset));
+        }
+        return std::format("if (c.budget >= {0}{1}) c.budget %= {0}; ", turn, plain);
+    }
+
     void control(const Insn &i, const Insn &ds) {
         const std::uint32_t a = i.pc, ret = a + 8;
         const std::uint32_t cost = pending_ + 2;
@@ -601,7 +648,7 @@ private:
         }
         switch (flow(i.op)) {
         case Flow::Branch:
-            line(std::format("{{ const bool t = {}; {} if (t) {{ {} }} }}", condition(i), slot, jump(t, a)));
+            line(std::format("{{ const bool t = {}; {} if (t) {{ {}{} }} }}", condition(i), slot, wait_skip(i, ds), jump(t, a)));
             break;
         case Flow::BranchLikely:
             line(std::format("if ({}) {{ {} {} }}", condition(i), slot, jump(t, a)));
@@ -1074,6 +1121,7 @@ private:
     std::set<std::uint32_t> labels_;
     bool flags_dead_{};  // the instruction simple() is writing sets vector-unit flags that nothing can see (vu0_flags_unseen)
     const bool vu0_old_ = [] { const char *e = std::getenv("PS2_VU0_HELPERS"); return e && std::string_view(e) == "old"; }();
+    const bool wait_off_ = [] { const char *e = std::getenv("PS2_EE_WAIT_SKIP"); return e && std::string_view(e) == "0"; }();
     const bool countdown_off_ = [] { const char *e = std::getenv("PS2_EE_COUNTDOWN"); return e && std::string_view(e) == "0"; }();
     std::size_t unserved_{};  // branch targets without a label that left through the dispatcher (see unserved())
     std::string *capture_{};
