@@ -104,3 +104,4 @@ settings.json
 # fork Windows: o QR do Pix vai no README; o registro do Compilar.cmd nao
 !/docs/pix-qrcode.png
 /compilar.log
+/versao.txt

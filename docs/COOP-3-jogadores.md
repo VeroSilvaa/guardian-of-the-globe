@@ -43,3 +43,7 @@ Os endereços de script (0x7xxxxx e 0x19xxxxx) valem para a primeira fase; outra
 ## Windows
 
 O usuário leva esta versão num zip para o Windows, faz o fork lá e traz o link quando estiver 100% (24/12/2026). Passos em `docs/FORK-WINDOWS.md`.
+
+## Alvos dos inimigos e entrada perto do jogador 1 (24/12/2026)
+- `PS2_COOP3_TARGETS=1` registra quem cada inimigo escolhe entre os jogadores 2 e 3 (o jogo original compara essa escolha com o jogador 1). luta.state: 3 de 3 inimigos escolheram o jogador 3 ao menos uma vez (um deles 226 vezes contra 136 do 2); coop.state: 4 de 4. usuario.state: poucas escolhas. chefe3.state: nenhuma escolha registrada (falta conferir o chefe). 91 lugares leem o jogador 2 sem medir distancia (`player 2 only`): nao se sabe se algum e de inimigo.
+- Entrada: o jogo poe os jogadores 2 e 3 num ponto fixo da fase (na luta, 380,8 0,4 -26,3, ~28 unidades do jogador 1). `place_new` (estado em `kSpawn`, memoria do jogo): quem ficou fora por 30 quadros ou mais e aparece longe e posto a 3 unidades do jogador 1, 8 quadros depois. A posicao tem ~30 copias (objeto +0x50, +0x1A0, +0x210, +0x240, +0x270, +0x350, corpo de colisao e outras); escrever so +0x50 nao adianta, entao todas as que tem o mesmo x e z, bit a bit, sao trocadas, menos dentro do jogador 1 e do outro parceiro. Vale tambem na volta depois de cair. `PS2_COOP3_SPAWN=0` desliga; `PS2_COOP3_TRACE=1` mostra as posicoes. Falta: os dois entrarem no mesmo quadro, outras fases, partida real.

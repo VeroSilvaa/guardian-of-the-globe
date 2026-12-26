@@ -178,8 +178,34 @@ bool open(const std::string &name, std::uint64_t size, Reader reader, Probe prob
 
 bool is_open() { return static_cast<bool>(g_reader); }
 
+namespace {
+std::vector<std::pair<std::uint32_t, std::uint32_t>> g_films;  // first sector, one past the last
+std::uint64_t g_film_reads = 0;
+}
+
+std::uint64_t film_reads() { return g_film_reads; }
+
+void find_films() {
+    g_films.clear();
+    const auto names = find("GAME.DIR"), wad = find("GAME.WAD");
+    constexpr std::size_t kLine = 72;  // a name of 64 bytes, the size, the sector inside GAME.WAD
+    if (!names || !wad || names->size < 4 || names->size > 1u << 20) return;
+    std::vector<std::uint8_t> bytes((names->size + kSector - 1) / kSector * static_cast<std::size_t>(kSector));
+    if (!read(names->sector, static_cast<std::uint32_t>(bytes.size() / kSector), bytes.data())) return;
+    for (std::size_t at = 4; at + kLine <= names->size; at += kLine) {
+        const char *name = reinterpret_cast<const char *>(bytes.data() + at);
+        const std::string_view text(name, std::find(name, name + 64, '\0') - name);
+        std::uint32_t size, sector;
+        std::memcpy(&size, name + 64, 4);
+        std::memcpy(&sector, name + 68, 4);
+        if (text.ends_with(".bik")) g_films.emplace_back(wad->sector + sector, wad->sector + sector + size / kSector + 1);
+    }
+}
+
 bool read(std::uint32_t sector, std::uint32_t count, void *out) {
     if (!g_reader) return false;
+    for (const auto &[first, end] : g_films)
+        if (sector >= first && sector < end) { ++g_film_reads; break; }
     const cost::Timer time_it(cost::kDisc);
     const std::size_t want = static_cast<std::size_t>(count) * kSector;
     if (cost::g_on) cost::g_disc_bytes += want;

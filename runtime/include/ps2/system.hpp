@@ -184,6 +184,7 @@ void flush_memory_card(bool hurry = false);
 // A copy of the memory card as the game sees it now (the file may be up to 50 frames behind). false when no card is in use. With
 // wait false the card is given up after a moment if a card command holds it.
 bool memory_card_image(std::vector<std::uint8_t> &out, bool wait);
+bool borrow_memory_card(const std::vector<std::uint8_t> *image);  // see iop/sio2.hpp
 // For a crash handler (runtime/src/iop/sio2.cpp): the newest card goes to "<card>.crash.ps2" beside the card file, never over it.
 // Returns 0 when the card had not changed since it was last written, 1 when the copy was written (`where`, if not null, names it),
 // 2 when the card was busy, 3 when the copy could not be written. It prints nothing.
@@ -202,13 +203,16 @@ struct QuickNotice {
 bool quick_notice(QuickNotice &notice);
 // The window thread calls this in its loop: a request the emulation does not answer (the game hangs inside the runner) is given up
 // after a few seconds, and an F9 is then answered from the window thread, without a save state.
-void quick_watchdog();
+void quick_watchdog(bool held = false);  // held: the host's quick menu holds the game
 // The folder for "states", "reports" or "logs": next to the memory card file (else next to the program), or --quick-dir.
 std::string quick_folder(const char *kind);
 // The pad recording that is being written: "<file> <when it began>", empty if none (emulation thread). A file is renamed when its quick save is
 // loaded again; the time inside it ("recorded ...") stays.
 std::string recording_name();
 void keep_recording();  // the one being written is not replaced by the next attempts (any thread)
+// A save state of a place that holds the game back (host/perfmon.cpp), written without a word to the player into states/gargalos/<name>.state with the
+// card copy beside it: one for each place, the newest few kept, apart from the quick saves (F8 never loads them). Any thread; PS2_SLOW_STATES=0 turns it off.
+void quick_slow_save(const std::string &name);
 // The newest quick save, "" when there is none (--load-state newest).
 std::string quick_newest_state();
 

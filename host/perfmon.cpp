@@ -5,7 +5,7 @@
 #include "ps2/system.hpp"
 #include "ps2/video.hpp"
 
-#ifndef __linux__
+#if !defined(__linux__) && !defined(_WIN32)
 
 namespace perfmon {
 void start(const std::string &) {}
@@ -27,12 +27,22 @@ void set_portuguese(bool) {}
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#include <tlhelp32.h>
+#else
 #include <dirent.h>
+#include <unistd.h>
+#endif
 #include <filesystem>
 #include <map>
 #include <mutex>
 #include <thread>
-#include <unistd.h>
 #include <vector>
 
 namespace perfmon {
@@ -74,7 +84,7 @@ int role_of(const std::string &name) {
     return kOther;
 }
 
-bool read_text(const std::string &path, char *buffer, std::size_t size) {
+[[maybe_unused]] bool read_text(const std::string &path, char *buffer, std::size_t size) {
     std::FILE *f = std::fopen(path.c_str(), "r");
     if (!f) return false;
     const std::size_t n = std::fread(buffer, 1, size - 1, f);
@@ -89,6 +99,63 @@ struct Sample {
     std::uint64_t major_faults = 0;
 };
 
+#ifdef _WIN32
+// Windows: the threads of this process from a snapshot, each with its name (SetThreadDescription in system.cpp, gpu.cpp, tiles.cpp) and its
+// kernel plus user time in 100 ns units. GetThreadDescription is looked up, as Windows before 10 1607 has none (all threads count as "other").
+std::uint64_t ticks_of(const FILETIME &t) { return (static_cast<std::uint64_t>(t.dwHighDateTime) << 32) | t.dwLowDateTime; }
+
+Sample read_threads() {
+    Sample s;
+    using GetDescription = HRESULT(WINAPI *)(HANDLE, PWSTR *);
+    static const auto get = reinterpret_cast<GetDescription>(reinterpret_cast<void *>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadDescription")));
+    const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return s;
+    THREADENTRY32 e{};
+    e.dwSize = sizeof e;
+    const DWORD self = GetCurrentProcessId();
+    for (BOOL more = Thread32First(snap, &e); more; more = Thread32Next(snap, &e)) {
+        if (e.th32OwnerProcessID != self) continue;
+        const HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, e.th32ThreadID);
+        if (!h) continue;
+        ThreadTime t;
+        FILETIME made, ended, kernel, user;
+        if (GetThreadTimes(h, &made, &ended, &kernel, &user)) t.ticks = ticks_of(kernel) + ticks_of(user);
+        PWSTR name = nullptr;
+        if (get && SUCCEEDED(get(h, &name)) && name) {
+            std::string ascii;
+            for (const wchar_t *c = name; *c; ++c) ascii += *c < 128 ? static_cast<char>(*c) : '?';
+            t.role = role_of(ascii);
+            LocalFree(name);
+        }
+        CloseHandle(h);
+        s.threads[static_cast<long>(e.th32ThreadID)] = t;
+    }
+    CloseHandle(snap);
+    return s;
+}
+
+struct Memory {
+    double resident = -1, pss = -1, swapped = -1, free = -1;
+};
+
+// resident: the working set; pss: the private bytes (what the program alone holds); free: the physical memory still available
+void read_memory(Memory &m, bool) {
+    PROCESS_MEMORY_COUNTERS_EX c{};
+    c.cb = sizeof c;
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&c), sizeof c)) {
+        m.resident = static_cast<double>(c.WorkingSetSize) / 1048576.0;
+        m.pss = static_cast<double>(c.PrivateUsage) / 1048576.0;
+    }
+    MEMORYSTATUSEX all{};
+    all.dwLength = sizeof all;
+    if (GlobalMemoryStatusEx(&all)) m.free = static_cast<double>(all.ullAvailPhys) / 1048576.0;
+}
+
+double core_mhz(int) { return -1; }
+
+void local_time(std::time_t t, std::tm &out) { localtime_s(&out, &t); }
+#else
+void local_time(std::time_t t, std::tm &out) { localtime_r(&t, &out); }
 // /proc/self/task/<tid>/stat: "tid (name) state ..."; the fields are counted from the last ')', as a name may hold anything
 Sample read_threads() {
     Sample s;
@@ -140,6 +207,7 @@ double core_mhz(int core) {
     if (core < 0 || !read_text("/sys/devices/system/cpu/cpu" + std::to_string(core) + "/cpufreq/scaling_cur_freq", text, sizeof text)) return -1;
     return std::strtod(text, nullptr) / 1000.0;
 }
+#endif
 
 float percentile(std::vector<float> &sorted, double p) {
     return sorted.empty() ? 0.0f : sorted[std::min(sorted.size() - 1, static_cast<std::size_t>(p * static_cast<double>(sorted.size())))];
@@ -172,7 +240,7 @@ const char *in_english(const char *held) {  // the log and the CSV file keep the
 // The list of the places where something held the game back: one line each in gargalos.txt, written as soon as it begins and brought up to date every second (Android ends the
 // program without a word). The seconds themselves are in the perf_*.csv the line names, and the recording with the frame number is the way back to the place (--replay).
 struct SlowPlace {
-    static constexpr std::size_t kWidth = 330;
+    static constexpr std::size_t kWidth = 400;
     static constexpr int kApart = 3;  // seconds without trouble that end one
     static constexpr int kSettle = 4;  // seconds after a quick load (a new recording) that say nothing about the place
     static constexpr int kKeep = 3;    // seconds of trouble that make the recording worth keeping
@@ -182,7 +250,7 @@ struct SlowPlace {
     int settled = 0;
     int quiet = 0, seconds = 0, players = 0;
     long at = 0;
-    std::string when, level, recording;
+    std::string when, level, recording, state;  // state: the save state of the moment the place began (states/gargalos, quick_slow_save)
     std::uint64_t first = 0, last = 0;
     double least_fps = 0, sum_fps = 0, sum_pictures = 0, sum_gpu = 0, most_emulation = 0;
     int hottest = -1;
@@ -204,10 +272,14 @@ struct SlowPlace {
             open = true, running = now, settled = since;
             const std::time_t t = std::time(nullptr);
             std::tm local{};
-            localtime_r(&t, &local);
+            local_time(t, local);
             char text[32];
             std::strftime(text, sizeof text, "%Y-%m-%d %H:%M:%S", &local);
             when = text, level = place.level, recording = rec;
+            char file[64];
+            std::strftime(file, sizeof file, "gargalo_%Y-%m-%d_%H-%M-%S", &local);
+            state = std::string(file) + "_f" + std::to_string(ps2::frames_run());
+            ps2::quick_slow_save(state);  // a state for every place: none replaces the one before (the newest few are kept)
             first = ps2::frames_run() - std::min<std::uint64_t>(ps2::frames_run(), static_cast<std::uint64_t>(fps));
             least_fps = fps;
             std::error_code error;
@@ -225,10 +297,10 @@ struct SlowPlace {
         std::string why;
         for (const auto &[name, count] : reasons) why += (why.empty() ? "" : "+") + name + (reasons.size() > 1 ? "(" + std::to_string(count) + "s)" : "");
         char line[kWidth];
-        std::snprintf(line, sizeof line, "%s | %s | %s | %d s | gargalo %s | fps %.0f (min %.0f) | imagens %.0f/s | GPU %.0f%% | emulacao ate %.0f%% | %ux | calor %d | quadros %llu a %llu | %s | %s",
+        std::snprintf(line, sizeof line, "%s | %s | %s | %d s | gargalo %s | fps %.0f (min %.0f) | imagens %.0f/s | GPU %.0f%% | emulacao ate %.0f%% | %ux | calor %d | quadros %llu a %llu | %s | %s | ponto states/gargalos/%s.state",
                       when.c_str(), level.empty() ? "menu ou mapa" : level.c_str(), players == 0 ? "sem jogador" : (std::to_string(players) + (players == 1 ? " jogador" : " jogadores")).c_str(), seconds,
                       why.c_str(), sum_fps / seconds, least_fps, sum_pictures / seconds, sum_gpu / seconds, most_emulation, ps2::video_scale(), hottest, static_cast<unsigned long long>(first),
-                      static_cast<unsigned long long>(last), csv.c_str(), recording.empty() ? "sem gravacao" : recording.c_str());
+                      static_cast<unsigned long long>(last), csv.c_str(), recording.empty() ? "sem gravacao" : recording.c_str(), state.c_str());
         write(at, line);
     }
     long write(long where, const std::string &text) const {  // a line of a fixed width, so it can be written again
@@ -246,8 +318,14 @@ struct SlowPlace {
 SlowPlace g_slow;
 
 void run() {
+#ifdef _WIN32
+    using SetDescription = HRESULT(WINAPI *)(HANDLE, PCWSTR);
+    if (const auto set = reinterpret_cast<SetDescription>(reinterpret_cast<void *>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription")))) set(GetCurrentThread(), L"ps2 perf");
+    const double tick_ms = 1e-4;  // GetThreadTimes counts in 100 ns
+#else
     pthread_setname_np(pthread_self(), "ps2 perf");
     const double tick_ms = 1000.0 / static_cast<double>(sysconf(_SC_CLK_TCK));
+#endif
     const auto begin = Clock::now();
     auto last = begin;
     Sample before = read_threads();
@@ -352,7 +430,7 @@ void start(const std::string &folder) {
     std::filesystem::create_directories(ps2::os::path(folder), error);
     const std::time_t t = std::time(nullptr);
     std::tm local{};
-    localtime_r(&t, &local);
+    local_time(t, local);
     char name[64];
     std::strftime(name, sizeof name, "/perf_%Y-%m-%d_%H-%M-%S.csv", &local);
     g_file = ps2::os::open(folder + name, "w");

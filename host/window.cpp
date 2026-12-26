@@ -4,6 +4,7 @@
 
 #include "ps2/coop3.hpp"
 #include "ps2/game_menu.hpp"
+#include "ps2/lan.hpp"
 #include "ps2/system.hpp"
 
 #ifdef _WIN32
@@ -48,6 +49,7 @@
 #include <vector>
 
 #include "keymap.hpp"
+#include "lan_page.hpp"
 #include "perfmon.hpp"
 #ifdef __ANDROID__
 #include "android_host.hpp"
@@ -456,7 +458,13 @@ void open_pad(int device) {
     const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(device);
     for (SDL_GameController *pad : g_pads)
         if (pad && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad)) == id) return;
-    for (int port = 0; port < pad_ports(); ++port)
+    // PS2_PAD_FIRST_PORT=3: real controllers start looking at port 3 (to test player 3 with one controller; the virtual ones of PS2_PAD_SCRIPT take 1 and 2)
+    static const int first_real = [] {
+        const std::string v = ps2::os::env("PS2_PAD_FIRST_PORT");
+        return v.empty() ? 0 : std::max(0, std::atoi(v.c_str()) - 1);
+    }();
+    const int first = SDL_JoystickIsVirtual(device) ? 0 : std::min(first_real, pad_ports() - 1);
+    for (int port = first; port < pad_ports(); ++port)
         if (!g_pads[port]) {
             g_pads[port] = SDL_GameControllerOpen(device);
 #ifdef __ANDROID__
@@ -1084,10 +1092,22 @@ const char *pad_label(int row) {
     return g_portuguese ? portuguese[row] : kPadActLabel[row];
 }
 
+// --- the LAN game: its pages are lines of the game's main menu (host/lan_page.hpp), its notes stand over the picture ---
+
+struct {
+    LanPage page;
+    unsigned seen = ~0u;  // the status looked at last
+    bool playing = false;
+    bool level = false;   // a client in a level
+    bool cover = false;   // a client while the host chooses: it sees "Please Wait" and not the menus
+    std::string host;
+    ps2::lan::Why told = ps2::lan::Why::none;
+} g_lan;
+
 // Makes the panel (the menu, or the note after it) for the window's size and hands it to the one who draws (or takes it away).
 void menu_paint(bool show_again = true) {
     if (show_again) g_menu_redraw = true;
-    g_overlay_on = g_menu.is_open() || !g_note_text.empty();
+    g_overlay_on = g_menu.is_open() || g_lan.cover || !g_note_text.empty();
     if (!g_overlay_on) {
 #ifdef PS2_GPU
         if (g_gpu_present) ps2::gs::gpu::set_overlay(nullptr, 0, 0, 0, 0);
@@ -1114,6 +1134,8 @@ void menu_paint(bool show_again = true) {
             for (int a = 0; a < quickmenu::kButtonRows; ++a) v.buttons.push_back({pad_label(a), pad_holder_text(kPadActMask[a])});
         v.note = g_key_note;
         g_menu.draw(w, h, v, g_menu_picture);
+    } else if (g_lan.cover) {
+        quickmenu::Menu::draw_wait(w, h, ps2::fill_screen(), say("Please Wait", "Aguarde"), g_note_text.empty() ? g_lan.host + say(" is choosing", " est\u00e1 escolhendo") : g_note_text, g_menu_picture);
     } else {
         quickmenu::Menu::draw_note(w, h, g_note_text, g_menu_picture);
     }
@@ -1164,14 +1186,14 @@ void menu_show_again() {
     SDL_RenderPresent(g_renderer);
 }
 
-void open_menu(const char *why, bool lan = false) {
+void open_menu(const char *why) {
     if (g_menu.is_open()) return;
     reload_keys_if_changed();
     g_note_text.clear();
     g_key_note.clear();
     gameart::look();
     g_menu_cover = ps2::game_menu::in_front_end();
-    g_menu.open(lan);
+    g_menu.open(ps2::lan::status().playing);
     g_menu_hold.store(true, std::memory_order_release);
 #ifdef __ANDROID__
     android_host::menu_shown(true);
@@ -1267,6 +1289,44 @@ void switch_language() {
     rewrite_keys_file([](const std::string &t) { return keymap::with_language(t, g_portuguese); }, "language");
 }
 
+void lan_note(const std::string &text, Uint32 ms) {
+    if (g_menu.is_open()) return;
+    if (g_note_text != text) {
+        g_note_text = text;
+        menu_paint();
+    }
+    g_note_until = SDL_GetTicks() + ms;
+}
+
+// each pass of the window thread: the page's presses, and what the network did meanwhile
+void lan_watch() {
+    const ps2::lan::Status s = ps2::lan::status();
+    g_lan.page.update(s, g_portuguese);
+    if (s.playing && s.percent >= 0) lan_note(say("Receiving the game: ", "Recebendo o jogo: ") + std::to_string(s.percent) + "%", 1500);
+    // the client: the host goes through the menus alone; in the level Start brings this player in, as with two controllers on one machine
+    if (const bool cover = !ps2::lan::automatic() && s.playing && s.player > 0 && ps2::lan::in_menus() && !ps2::lan::film(); cover != g_lan.cover) {
+        g_lan.cover = cover;
+        g_lan.host = s.names[0];
+        menu_paint();
+    }
+    if (const bool level = !ps2::lan::automatic() && s.playing && s.player > 0 && !ps2::lan::in_menus() && !ps2::lan::plays(); level != g_lan.level) {
+        g_lan.level = level;
+        const std::string text = say("Press Start to join", "Aperte Start para entrar");
+        if (level) lan_note(text, 6000);
+        else if (g_note_text == text) g_note_until = SDL_GetTicks();
+    }
+    if (!s.waiting.empty()) lan_note(say("Waiting for ", "Esperando ") + s.waiting + "...", 600);
+    if (s.version == g_lan.seen) return;
+    g_lan.seen = s.version;
+    if (s.playing != g_lan.playing) {
+        g_lan.playing = s.playing;
+        if (s.playing) close_menu("the LAN game begins");  // the game must run to hand its state over, or to take the host's
+    }
+    if (s.why == g_lan.told) return;
+    g_lan.told = s.why;
+    if (s.why != ps2::lan::Why::none && !g_lan.page.is_open()) lan_note(LanPage::why(s.why, g_portuguese), 8000);
+}
+
 // what an entry does; step is -1 or 1 for left and right (Enter and a click go forward)
 void menu_command(quickmenu::Command c, int step) {
     using quickmenu::Command;
@@ -1286,14 +1346,22 @@ void menu_command(quickmenu::Command c, int step) {
         return;
     case Command::language:
         switch_language();
+        if (ps2::lan::playing()) g_key_note = say("The LAN game stays in the host's language", "O jogo em LAN fica no idioma do host");
         break;
     case Command::fill:
         ps2::set_fill_screen(!ps2::fill_screen());
         g_tex_w = 0;  // (the SDL renderer sets the shape together with its texture)
         g_keys.full_screen = ps2::fill_screen() ? 1 : 0;
+#ifndef __ANDROID__
+        // on a computer "Full Screen" is the window's too (the Android app always fills the screen; F11 still switches only the window)
+        SDL_SetWindowFullscreen(g_window, ps2::fill_screen() ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+#endif
         rewrite_keys_file([](const std::string &t) { return keymap::with_full_screen(t, ps2::fill_screen()); }, "full screen");
         break;
-    case Command::lan_leave: close_menu("Back"); return;
+    case Command::lan_leave:
+        ps2::lan::leave();
+        close_menu("Leave the LAN game");
+        return;
     case Command::look:
         if (g_scale_next >= 3) g_key_note = say("Only at 1x or 2x resolution", "S\u00f3 na resolu\u00e7\u00e3o 1x ou 2x");
         else cycle_look(step);
@@ -1486,7 +1554,9 @@ bool menu_event(const SDL_Event &e) {
         case SDL_CONTROLLER_BUTTON_A: menu_command(g_menu.choose(), 1); break;  // Cross (the bottom button)
         case SDL_CONTROLLER_BUTTON_B: case SDL_CONTROLLER_BUTTON_Y: back("Triangle"); break;  // Triangle leaves a menu of this game; Circle too
         case SDL_CONTROLLER_BUTTON_GUIDE: close_menu("the Guide button"); break;
-        case SDL_CONTROLLER_BUTTON_START: close_menu("Start"); break;
+        case SDL_CONTROLLER_BUTTON_START:
+            close_menu("Start");
+            break;
         default: break;
         }
         return true;
@@ -1524,7 +1594,7 @@ void show_notice() {
             g_note_wanted = false;
             if (!g_menu.is_open()) {
                 const auto is = [&](const char *t) { return n.text.rfind(t, 0) == 0; };
-                g_note_text = is("Saved") ? say("Saved", "Salvo") : is("Loaded") ? say("Loaded", "Carregado") : is("No quick save") ? say("No quick save yet", "Nada salvo ainda") : n.text;
+                g_note_text = is("Saved") ? say("Saved", "Salvo") : is("Loaded") ? say("Loaded", "Carregado") : is("Only the host") ? say("Only the host can load", "S\u00f3 o host pode carregar") : is("No quick save") ? say("No quick save yet", "Nada salvo ainda") : n.text;
                 g_note_until = SDL_GetTicks() + 2500;
                 menu_paint(false);
             }
@@ -1568,7 +1638,7 @@ struct EventTimer {
 void poll() {
     window_stage("window thread: starting a pass of poll()");
     if (!g_script.empty()) play_pad_script();
-    ps2::quick_watchdog();
+    ps2::quick_watchdog(g_menu_hold.load(std::memory_order_acquire));
     take_key_card_answer();
     SDL_Event e;
     while (timed_poll_event(e)) {
@@ -1606,9 +1676,10 @@ void poll() {
         else if (e.key.keysym.scancode == SDL_SCANCODE_F4) volume_key(1);
         else if (e.key.keysym.scancode == SDL_SCANCODE_F6 && !e.key.repeat) volume_key(0);
         if (e.key.keysym.scancode == SDL_SCANCODE_F2) cycle_look();
-            if (e.key.keysym.scancode == SDL_SCANCODE_F5) ps2::quick_request(ps2::QuickKey::save);
-            else if (e.key.keysym.scancode == SDL_SCANCODE_F8) ps2::quick_request(ps2::QuickKey::load);
-            else if (e.key.keysym.scancode == SDL_SCANCODE_F9) ps2::quick_request(ps2::QuickKey::report);
+            // not on the key's repeats: F5 held for a moment made a 56 MB save every half second (9 in 4 s)
+            if (e.key.keysym.scancode == SDL_SCANCODE_F5 && !e.key.repeat) ps2::quick_request(ps2::QuickKey::save);
+            else if (e.key.keysym.scancode == SDL_SCANCODE_F8 && !e.key.repeat) ps2::quick_request(ps2::QuickKey::load);
+            else if (e.key.keysym.scancode == SDL_SCANCODE_F9 && !e.key.repeat) ps2::quick_request(ps2::QuickKey::report);
         }
         if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED && g_gpu_present) {
             int w = 0, h = 0;
@@ -1644,10 +1715,17 @@ void poll() {
     poll_port(1);
     if (ps2::coop3::on()) poll_port(2);
     show_notice();
+    lan_watch();
     if (const auto entry = ps2::game_menu::take_open_request(); entry != ps2::game_menu::Entry::none) {
-        const bool lan = entry == ps2::game_menu::Entry::lan;
-        if (entry == ps2::game_menu::Entry::language) switch_language();
-        else open_menu(lan ? "LAN in the game's menu" : "More Settings in the game's menu", lan);
+        using ps2::game_menu::Entry;
+        // during a LAN game every machine sees player 1's presses: they are the host's, and the language is one for all
+        const bool shared = ps2::lan::status().playing;
+        if (shared && ps2::lan::player() != 0) (void)0;
+        else if (entry == Entry::cancel) ps2::lan::leave();  // both go back to their own main menu
+        else if (entry == Entry::lan && !shared) g_lan.page.open();
+        else if (entry == Entry::lan || entry == Entry::settings)  // in a LAN game: the panel has the line that ends it
+            open_menu("More Settings in the game's menu");
+        else if (!shared) switch_language();
     }
     if (static bool moved = false; g_menu.closed()) {
         finish_closing(g_close_why.c_str());
@@ -1658,6 +1736,7 @@ void poll() {
     if (static bool looked = false; !looked && ps2::game_menu::art_ready()) {  // the main menu's pictures are gone in a level: keep them now
         looked = true;
         gameart::look();
+        if (g_lan.cover) menu_paint();
     }
 #ifdef __ANDROID__
     if (std::string note; android_host::take_note(note)) {
@@ -1749,6 +1828,11 @@ void wait_until(std::uint64_t target) {
 
 void pace() {
     if (no_limit()) return;
+    // the time the LAN game waited for the other player is no slowness of this machine: no stretched sound, no rush to catch up
+    if (const double ms = ps2::lan::take_waited_ms(); ms > 0.0) {
+        if (g_pipe) g_pipe->note_wait(ms / 1000.0);
+        if (g_last) g_last += static_cast<std::uint64_t>(ms / 1000.0 * static_cast<double>(SDL_GetPerformanceFrequency()));
+    }
     static bool stuck = false;  // the device took no sound for a second; the clock paces the game until it takes some again
     if (g_audio && !audio_paced() && !stuck) {
         g_pipe->frame(audio_seconds());
@@ -2133,6 +2217,10 @@ void finish_audio() {
         std::fprintf(stderr, "[audio] the device got %.2f s of sound in %.2f s; the queue ran dry %llu times (about %.2f s of silence in between), %llu samples dropped\n",
                      static_cast<double>(s.pushed) / 48000.0, wall, static_cast<unsigned long long>(s.dry), static_cast<double>(s.silence) / 48000.0,
                      static_cast<unsigned long long>(s.dropped));
+        // the pictures the screen got (the 'pictures' limit leaves some out): on Windows there is no perfmon CSV, so this line is the count
+        if (wall > 0.0)
+            std::fprintf(stderr, "[video] %llu pictures drawn in %.2f s: %.1f a second\n", static_cast<unsigned long long>(ps2::pictures_drawn()), wall,
+                         static_cast<double>(ps2::pictures_drawn()) / wall);
         if (g_pipe->config().stretch)
             std::fprintf(stderr, "[audio] stretching: %.2f s of game sound played as %.2f s, %.2f s of that stretched (slowest tempo x%.2f; %.2f s at the limit of x%.1f, where it runs dry like without stretching)\n",
                          s.consumed / 48000.0, static_cast<double>(s.played) / 48000.0, static_cast<double>(s.stretched) / 48000.0, 1.0 / s.slowest,
@@ -2213,6 +2301,9 @@ bool open_window(bool fullscreen) {
     if (!g_sharp_locked && g_keys.sharp_2d >= 0) ps2::os::set_env("PS2_SHARP_2D", std::to_string(g_keys.sharp_2d));
     g_sharp_now = ps2::os::env("PS2_SHARP_2D").empty() ? 1 : std::clamp(std::atoi(ps2::os::env("PS2_SHARP_2D").c_str()), 0, 2);
     g_sharp_next = g_sharp_locked ? g_sharp_now : (g_keys.sharp_2d >= 0 ? g_keys.sharp_2d : g_sharp_now);
+#ifndef __ANDROID__
+    if (g_keys.full_screen == 1) fullscreen = true;  // "Full Screen" chosen in the quick menu (keys.ini full_screen = on)
+#endif
     Uint32 flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0u);
 #ifdef __APPLE__
     if (!std::getenv("PS2_SDL_RENDERER")) flags |= SDL_WINDOW_METAL;

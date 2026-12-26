@@ -1,2 +1,4 @@
 // Icone do Ben 10.exe (fork Windows): o mesmo desenho do app Android, feito de app/windows/icone.svg.
 1 ICON "ben10.ico"
+// manifesto: os botoes "Atualizar" e "Pular" usam a janela de tarefa do Windows (comctl32 6)
+1 24 "ben10.manifest"

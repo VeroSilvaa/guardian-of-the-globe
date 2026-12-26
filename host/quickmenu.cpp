@@ -291,6 +291,20 @@ Canvas start(Picture &out, int window_width, int window_height, float w, float h
 constexpr float kFrameX = 10, kFrameY = 32, kFrameW = 620, kFrameH = 392;
 constexpr float kInX = 28, kInY = 50, kInW = 584, kInH = 356;
 
+// As in the game's pause menu: its corner four times, mirrored, and between them the corner's last pixels drawn out into rails. n: the corner's size here.
+void rails(Canvas &c, float x, float y, float w, float h, float n) {
+    const Image &f = gameart::art().frame;
+    const float s = static_cast<float>(f.w), right = x + w, bottom = y + h;
+    c.image(f, s - 1.5f, 0, 1, s, x + n, y, w - 2 * n, n);
+    c.image(f, s - 1.5f, s, 1, -s, x + n, bottom - n, w - 2 * n, n);
+    c.image(f, 0, s - 1.5f, s, 1, x, y + n, n, h - 2 * n);
+    c.image(f, s, s - 1.5f, -s, 1, right - n, y + n, n, h - 2 * n);
+    c.image(f, 0, 0, s, s, x, y, n, n);
+    c.image(f, s, 0, -s, s, right - n, y, n, n);
+    c.image(f, 0, s, s, -s, x, bottom - n, n, n);
+    c.image(f, s, s, -s, -s, right - n, bottom - n, n, n);
+}
+
 void panel(Canvas &c) {
     const gameart::Art &art = gameart::art();
     const float in_right = kInX + kInW, in_bottom = kInY + kInH;
@@ -304,17 +318,7 @@ void panel(Canvas &c) {
         }
         return;
     }
-    // As in the game's pause menu: its corner four times, mirrored, and between them the corner's last pixels drawn out into rails.
-    const Image &f = art.frame;
-    const float n = static_cast<float>(f.w), right = kFrameX + kFrameW, bottom = kFrameY + kFrameH;
-    c.image(f, n - 1.5f, 0, 1, n, kFrameX + n, kFrameY, kFrameW - 2 * n, n);
-    c.image(f, n - 1.5f, n, 1, -n, kFrameX + n, bottom - n, kFrameW - 2 * n, n);
-    c.image(f, 0, n - 1.5f, n, 1, kFrameX, kFrameY + n, n, kFrameH - 2 * n);
-    c.image(f, n, n - 1.5f, -n, 1, right - n, kFrameY + n, n, kFrameH - 2 * n);
-    c.image(f, 0, 0, n, n, kFrameX, kFrameY, n, n);
-    c.image(f, n, 0, -n, n, right - n, kFrameY, n, n);
-    c.image(f, 0, n, n, -n, kFrameX, bottom - n, n, n);
-    c.image(f, n, n, -n, -n, right - n, bottom - n, n, n);
+    rails(c, kFrameX, kFrameY, kFrameW, kFrameH, static_cast<float>(art.frame.w));
 }
 
 // The way in, as in the game: a folded frame comes from the left with the hero behind it, then it opens. The way out is the same backwards.
@@ -346,7 +350,7 @@ std::string entry_text(Command command, const Values &v, bool armed) {
     case Command::load: return say("Quick Load", "Carregar R\u00e1pido");
     case Command::language: return say("Language: English", "Idioma: Portugu\u00eas (BR)");
     case Command::fill: return say("Full Screen: ", "Tela Cheia: ") + on(v.fill);
-    case Command::lan_leave: return say("Back", "Voltar");
+    case Command::lan_leave: return armed ? say("Really Leave?", "Sair Mesmo?") : say("Leave the LAN Game", "Sair do Jogo em LAN");
     case Command::look:
         if (v.scale >= 3) return say("Picture: Native", "Imagem: Original");  // the smoothing has no effect at these sizes
         return v.look ? say("Picture: Enhanced", "Imagem: Melhorada") : say("Picture: Native", "Imagem: Original");
@@ -369,21 +373,22 @@ std::string entry_text(Command command, const Values &v, bool armed) {
 }  // namespace
 
 std::vector<Command> Menu::entries() const {
-    if (page_ == Page::lan) return {Command::lan_leave};
     std::vector<Command> list = {Command::resume, Command::save, Command::load, Command::language, Command::fill, Command::look, Command::scale, Command::pictures, Command::sharp_2d};
     if (touch_device_) list.insert(list.end(), {Command::touch, Command::meter});
     list.push_back(Command::buttons);
     if (touch_device_) list.push_back(Command::update);
+    if (lan_game_) list.push_back(Command::lan_leave);
     list.push_back(Command::quit);
     return list;
 }
 
 int Menu::count() const { return on_buttons_page() ? kButtonRows + 2 : static_cast<int>(entries().size()); }
 
-void Menu::open(bool lan) {
+void Menu::open(bool lan_game) {
     open_ = true;
     closing_ = capturing_ = armed_ = false;
-    page_ = lan ? Page::lan : Page::settings;
+    page_ = Page::settings;
+    lan_game_ = lan_game;
     selected_ = 0;  // always starts on Resume, so a second press of the button that opened it gives the game back
     moved_ = {};
 }
@@ -434,7 +439,7 @@ Command Menu::choose() {
         capturing_ = armed_ = false;
         selected_ = 0;
         moved_ = Clock::now() - std::chrono::milliseconds(static_cast<int>(kSlideMs));
-    } else if (c == Command::quit) {
+    } else if (c == Command::quit || c == Command::lan_leave) {
         armed_ = !armed_;  // asks once
         return armed_ ? Command::none : c;
     }
@@ -490,14 +495,13 @@ void Menu::draw(int window_width, int window_height, const Values &v, Picture &o
         entry_h_ = 0;  // nothing to point at yet
         return;
     }
-    const bool buttons = on_buttons_page(), lan = page_ == Page::lan;
-    c.text(112, 26, 1.3f, buttons ? say("Controller", "Controle") : lan ? "LAN" : say("More Settings", "Mais Ajustes"), kWhite, true);
+    const bool buttons = on_buttons_page();
+    c.text(112, 26, 1.3f, buttons ? say("Controller", "Controle") : say("More Settings", "Mais Ajustes"), kWhite, true);
     const int n = count();
     const bool hero = !art.hero.empty();
     const float left = hero ? 300.0f : kInX + 10, wide = kInX + kInW - 14 - left, middle = left + wide / 2;
     const float first = kInY + 12, pitch = std::min(34.0f, (kInH - 26) / static_cast<float>(n)), above = first + (kInH - 26 - pitch * static_cast<float>(n)) / 2;
     const std::vector<Command> list = entries();
-    if (lan) c.line(middle, above - 34, 1.2f, say("In Development", "Em Desenvolvimento"), kWhite, wide);
     for (int i = 0; i < n; ++i) {
         const bool lit = i == selected_;
         std::string t;
@@ -521,14 +525,35 @@ void Menu::draw(int window_width, int window_height, const Values &v, Picture &o
     bottom_ = out.y + static_cast<int>((hint + 30) * c.ky);
 }
 
+void Menu::draw_wait(int window_width, int window_height, bool fill, const std::string &title, const std::string &text, Picture &out) {
+    const gameart::Art &art = gameart::art();
+    Canvas c = start(out, window_width, window_height, kScreenW, kScreenH, fill);
+    c.rect(0, 0, kScreenW, kScreenH, 0xFF000000);
+    if (!art.backdrop.empty()) c.image(art.backdrop, 0, 60, 512, 336, 0, 0, kScreenW, kScreenH);
+    panel(c);
+    const float middle = kInX + kInW / 2, centre = kInY + kInH / 2;
+    c.line(middle, centre - 18, 1.22f, title, kYellow, kInW - 40);
+    c.line(middle, centre + 18, 1.0f, text, kWhite, kInW - 40);
+}
+
 void Menu::draw_note(int window_width, int window_height, const std::string &text, Picture &out) {
-    const float w = std::min(600.0f, Canvas::width(text, 1.0f, false) + 40), h = 34;
+    // the game's own frame and background, and the letters of its pause menu's lines
+    const gameart::Art &art = gameart::art();
+    const bool framed = !art.frame.empty();
+    const float n = 17, size = 0.85f, w = std::min(600.0f, Canvas::width(text, size, false) + (framed ? 48 : 40)), h = framed ? 40 : 34;
     Canvas c = start(out, window_width, window_height, w, h);
-    out.y = window_height / 20;
-    c.rect(0, 0, w, h, kPanel);
-    c.rect(0, 0, w, 2, kGreen);
-    c.rect(0, h - 2, w, 2, kGreen);
-    c.line(w / 2, h / 2, 1.0f, text, kWhite, w - 20);
+    out.y = window_height / 40;
+    if (framed) {
+        const float in_x = (kInX - 6 - kFrameX) * n / 64, in_y = (kInY - 6 - kFrameY) * n / 64;
+        if (!art.backdrop.empty()) c.image(art.backdrop, 0, 200, 512, 512 * h / w, in_x, in_y, w - 2 * in_x, h - 2 * in_y, rgba(95, 105, 95, 255));
+        else c.rect(in_x, in_y, w - 2 * in_x, h - 2 * in_y, kPanel);
+        rails(c, 0, 0, w, h, n);
+    } else {
+        c.rect(0, 0, w, h, kPanel);
+        c.rect(0, 0, w, 2, kGreen);
+        c.rect(0, h - 2, w, 2, kGreen);
+    }
+    c.line(w / 2, h / 2, size, text, kWhite, w - (framed ? 36 : 20));
 }
 
 }  // namespace quickmenu
