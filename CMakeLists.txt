@@ -82,6 +82,7 @@ else()
         runtime/src/system.cpp
         runtime/src/game_menu.cpp
         runtime/src/coop3.cpp
+        runtime/src/lan.cpp
         runtime/src/kernel.cpp
         runtime/src/hw.cpp
         runtime/src/cop.cpp
@@ -135,6 +136,9 @@ else()
         # the compiler this runner was built with is the last place vu_live.cpp looks for one
         set_property(SOURCE runtime/src/live_build.cpp APPEND PROPERTY COMPILE_DEFINITIONS "PS2_LIVE_DEFAULT_CXX=\"${CMAKE_CXX_COMPILER}\"")
     endif()
+endif()
+if(WIN32)
+    target_link_libraries(ps2runtime ${PS2_API} ws2_32)  # lan.cpp
 endif()
 if(NOT WIN32 AND NOT EMSCRIPTEN)
     target_link_libraries(ps2runtime ${PS2_API} ${CMAKE_DL_LIBS})  # vu_live.cpp loads libraries with dlopen
@@ -614,6 +618,12 @@ if(PS2_GENERATED)
         return()
     endif()
 
+    # what the two sides of a LAN game compare (cmake/lan_build_id.cmake): the same for every processor
+    file(GLOB_RECURSE PS2_LAN_SOURCES CONFIGURE_DEPENDS runtime/src/*.cpp runtime/src/*.hpp runtime/src/*.inc runtime/include/*.hpp "${PS2_GENERATED}/unit*.?pp" "${PS2_GENERATED}/table.cpp")
+    add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/lan_build_id.cpp"
+        COMMAND ${CMAKE_COMMAND} "-DROOT=${CMAKE_SOURCE_DIR}" "-DGENERATED=${PS2_GENERATED}" "-DOUT=${CMAKE_BINARY_DIR}/lan_build_id.cpp" -P "${CMAKE_SOURCE_DIR}/cmake/lan_build_id.cmake"
+        DEPENDS ${PS2_LAN_SOURCES} "${CMAKE_SOURCE_DIR}/cmake/lan_build_id.cmake" VERBATIM)
+
     if(ANDROID)
         # The game as libmain.so, which SDL's Java activity loads (host/android_main.cpp, android/). SDL2 is built from its source with the
         # app, so its Java and its C side are always the same version.
@@ -629,14 +639,14 @@ if(PS2_GENERATED)
         option(PS2_ANDROID_DEBUG "Android: the runtime and the host with -O0 (slow), the game still optimised" OFF)
         target_compile_options(ps2game PRIVATE -O3 -g0)
         target_compile_options(ps2runtime PRIVATE $<IF:$<BOOL:${PS2_ANDROID_DEBUG}>,-O0,-O3> -Wno-unused-variable -Wno-unused-function)
-        add_library(main SHARED host/android_main.cpp host/main.cpp host/crash.cpp host/perfmon.cpp host/window.cpp host/keymap.cpp host/quickmenu.cpp host/gameart.cpp host/stretch.cpp)
+        add_library(main SHARED "${CMAKE_BINARY_DIR}/lan_build_id.cpp" host/android_main.cpp host/main.cpp host/crash.cpp host/perfmon.cpp host/window.cpp host/keymap.cpp host/quickmenu.cpp host/lan_page.cpp host/gameart.cpp host/stretch.cpp)
         target_compile_definitions(main PRIVATE PS2_WINDOW)
         target_link_libraries(main PRIVATE ps2game ps2runtime SDL2::SDL2 android log)
         # no symbol left over until the game starts; pages of 16 KB (devices from 2025 on); the .so's own calls do not go through the PLT
         target_link_options(main PRIVATE -Wl,-z,defs -Wl,-z,max-page-size=16384 -Wl,-Bsymbolic)
         return()
     endif()
-    add_executable(ps2run host/main.cpp host/crash.cpp)  # crash.cpp: the lines a crash writes to the log
+    add_executable(ps2run host/main.cpp host/crash.cpp "${CMAKE_BINARY_DIR}/lan_build_id.cpp")  # crash.cpp: the lines a crash writes to the log
     target_link_libraries(ps2run PRIVATE ps2game ps2runtime)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
         target_sources(ps2run PRIVATE host/profile.cpp)
@@ -645,6 +655,18 @@ if(PS2_GENERATED)
         target_sources(ps2run PRIVATE host/profile_win.cpp)
         target_compile_definitions(ps2run PRIVATE PS2_PROFILE)
         target_link_libraries(ps2run PRIVATE winmm)
+    endif()
+    if(WIN32)
+        # Icone do executavel (app/windows/icone.rc); sem compilador de recursos (alguns cruzados do Linux), sai sem icone.
+        include(CheckLanguage)
+        check_language(RC)
+        if(CMAKE_RC_COMPILER)
+            enable_language(RC)
+            target_sources(ps2run PRIVATE app/windows/icone.rc)
+        endif()
+        # sem launcher: antes de abrir, pergunta ao GitHub se o fork tem versao nova (host/update_win.cpp, atualizar.ini ao lado do programa)
+        target_sources(ps2run PRIVATE host/update_win.cpp)
+        target_link_libraries(ps2run PRIVATE winhttp)
     endif()
     if(WIN32)
         # The main thread of a headless run (and the window thread) get 1 MB on Windows, 8 MB on Linux; the emulation thread's own
@@ -663,7 +685,7 @@ if(PS2_GENERATED)
     endif()
     find_package(SDL2 QUIET)
     if(SDL2_FOUND AND NOT EMSCRIPTEN)
-        target_sources(ps2run PRIVATE host/window.cpp host/perfmon.cpp host/keymap.cpp host/quickmenu.cpp host/gameart.cpp host/stretch.cpp)
+        target_sources(ps2run PRIVATE host/window.cpp host/perfmon.cpp host/keymap.cpp host/quickmenu.cpp host/lan_page.cpp host/gameart.cpp host/stretch.cpp)
         target_compile_definitions(ps2run PRIVATE PS2_WINDOW)
         if(WIN32 AND PS2_WIN_STATIC AND TARGET SDL2::SDL2-static)
             target_link_libraries(ps2run PRIVATE SDL2::SDL2-static)
@@ -687,7 +709,7 @@ if(PS2_GENERATED)
             set_target_properties(ps2run PROPERTIES WIN32_EXECUTABLE ON)
         endif()
         # the game controller path tested with SDL's virtual controllers, no game needed: ninja -C build/native-<game> ps2padtest
-        add_executable(ps2padtest EXCLUDE_FROM_ALL host/pad_test.cpp host/window.cpp host/perfmon.cpp host/keymap.cpp host/quickmenu.cpp host/gameart.cpp host/stretch.cpp)
+        add_executable(ps2padtest EXCLUDE_FROM_ALL host/pad_test.cpp host/window.cpp host/perfmon.cpp host/keymap.cpp host/quickmenu.cpp host/lan_page.cpp host/gameart.cpp host/stretch.cpp)
         target_include_directories(ps2padtest PRIVATE runtime/src)
         target_link_libraries(ps2padtest PRIVATE ps2runtime SDL2::SDL2)
     endif()

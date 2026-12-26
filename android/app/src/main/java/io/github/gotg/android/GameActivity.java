@@ -6,6 +6,7 @@ import android.content.IntentFilter;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.hardware.input.InputManager;
+import android.net.wifi.WifiManager;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -14,6 +15,7 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.provider.Settings;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -57,6 +59,8 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
         nativeSetenv("PS2_VU_RECORD", folder("vu1"));
         nativeSetenv("PS2_VU0_RECORD", folder("vu0"));
         nativeSetenv("TMPDIR", getCacheDir().getPath());
+        String name = Settings.Global.getString(getContentResolver(), Settings.Global.DEVICE_NAME);  // o nome que o outro jogador ve no LAN
+        nativeSetenv("PS2_DEVICE_NAME", name == null || name.trim().isEmpty() ? Build.MODEL : name.trim());
         String extra = getIntent().getStringExtra("env");
         if (extra == null) return;
         for (String entry : extra.split(";")) {
@@ -168,6 +172,29 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
             menuOpen = on;
             showPad();
         });
+    }
+
+    private WifiManager.WifiLock wifiAwake;
+    private WifiManager.MulticastLock wifiHears;
+
+    /** Durante o LAN: sem economia de energia no Wi-Fi (atraso) e com os pacotes de busca, que vao para todos, chegando ao app. */
+    void keepWifi(boolean on) {
+        LanService.set(this, on);
+        WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+        if (wifi == null) return;
+        if (wifiAwake == null) {
+            wifiAwake = wifi.createWifiLock(Build.VERSION.SDK_INT >= 29 ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY : WifiManager.WIFI_MODE_FULL_HIGH_PERF, "gotg:lan");
+            wifiAwake.setReferenceCounted(false);
+            wifiHears = wifi.createMulticastLock("gotg:lan");
+            wifiHears.setReferenceCounted(false);
+        }
+        if (on) {
+            wifiAwake.acquire();
+            wifiHears.acquire();
+        } else {
+            wifiAwake.release();
+            wifiHears.release();
+        }
     }
 
     void update(boolean portuguese) { runOnUiThread(() -> Updater.run(this, portuguese)); }

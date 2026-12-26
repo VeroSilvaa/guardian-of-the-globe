@@ -1,0 +1,23 @@
+# Writes OUT: a number of the sources that decide how the game plays (the runtime and the translated game), which two machines of a LAN game compare
+# (runtime/src/lan.cpp, identity()). The programs themselves differ between x86 and ARM; their sources must not. Line ends do not count (Windows).
+# The vector unit programs (vu*.cpp) are left out: which of them are compiled ahead differs between machines, and the rest run interpreted, the same.
+file(GLOB_RECURSE files RELATIVE "${ROOT}" "${ROOT}/runtime/src/*.cpp" "${ROOT}/runtime/src/*.hpp" "${ROOT}/runtime/src/*.inc" "${ROOT}/runtime/include/*.hpp")
+list(SORT files)
+set(all "")
+foreach(f IN LISTS files)
+    file(READ "${ROOT}/${f}" text)
+    string(REPLACE "\r\n" "\n" text "${text}")
+    string(SHA256 h "${text}")
+    string(APPEND all "${f} ${h}\n")
+endforeach()
+file(GLOB game RELATIVE "${GENERATED}" "${GENERATED}/unit*.cpp" "${GENERATED}/unit*.hpp" "${GENERATED}/table.cpp")
+list(SORT game)
+foreach(f IN LISTS game)
+    file(READ "${GENERATED}/${f}" text)
+    string(REPLACE "\r\n" "\n" text "${text}")
+    string(SHA256 h "${text}")
+    string(APPEND all "${f} ${h}\n")
+endforeach()
+string(SHA256 id "${all}")
+string(SUBSTRING "${id}" 0 16 id)
+file(WRITE "${OUT}" "#include \"ps2/lan.hpp\"\nstatic const bool known = (ps2::lan::set_build(0x${id}ull), true);\n")

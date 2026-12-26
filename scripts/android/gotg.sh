@@ -37,6 +37,8 @@ Depuração
 
 LAN (2 jogadores: host e um cliente)
   igualdade [quadros]   grava no PC e repete no aparelho, conferindo se os dois jogam exatamente igual
+  lan <host> <cliente>  abre o jogo nos dois aparelhos (seriais do adb), que se acham e começam sozinhos, e mostra o registro do LAN;
+                        aceita depois PS2_X=valor e --opção (só para o host: --load-state, --press)
 
 Desempenho
   desempenho            traz as medições de CPU, GPU e RAM e mostra o gargalo
@@ -316,7 +318,10 @@ perfil() {
   [ -n "$pid" ] || erro "o jogo não está aberto"
   mkdir -p "$saida"
   echo "Medindo $seg segundos: fique na cena que está lenta"
-  python3 "$n/simpleperf/app_profiler.py" -p "$PKG" --pid "$pid" -r "-e cpu-clock -f 1000 -g --duration $seg" -lib "$ROOT/build/simbolos/$abi" -o "$saida/perf.data" \
+  cd "$saida"  # o simpleperf guarda aqui, em binary_cache, uma cópia das bibliotecas (com o jogo dentro)
+  # :u = só o código do app; o Galaxy A15 recusa medir a parte do sistema
+  # o simpleperf procura o adb no PATH e, com mais de um aparelho ligado, o serial nesta variável
+  PATH="$(sdk)/platform-tools:$PATH" ANDROID_SERIAL="${APARELHO:-}" python3 "$n/simpleperf/app_profiler.py" -p "$PKG" -r "-e task-clock:u -f 1000 -g --duration $seg" -lib "$ROOT/build/simbolos/$abi" -o "$saida/perf.data" \
     || erro "o simpleperf não conseguiu medir. Em emuladores isso depende da imagem; no celular funciona"
   python3 "$n/simpleperf/report.py" -i "$saida/perf.data" --sort comm,symbol --percent-limit 0.7 | head -60
   python3 "$n/simpleperf/report_html.py" -i "$saida/perf.data" -o "$saida/perfil.html" --no_browser > /dev/null && echo "Gráfico completo: build/desempenho/perfil.html"
@@ -364,6 +369,30 @@ igualdade() {
   esac
 }
 
+# Dois aparelhos (ou emuladores) na mesma rede: um cria a sala, o outro a procura, e a partida começa sem tocar em nada (PS2_LAN_AUTO).
+lan() {
+  [ $# -ge 2 ] || erro "diga os dois aparelhos: gotg.sh lan <serial do host> <serial do cliente>   (seriais em: adb devices)"
+  local host="$1" cliente="$2" entrar=join ip a; shift 2
+  case "$host/$cliente" in
+    emulator-*/emulator-*) ;;
+    emulator-*/*) erro "com emulador e celular, o host tem de ser o celular (o emulador fica atrás do PC, e o celular não o alcança)" ;;
+    */emulator-*)  # o emulador não procura fora da rede dele: recebe o IP do celular (o PC e o celular na mesma rede)
+      APARELHO="$host"; aparelho
+      ip=$(adb_ shell ip -4 -o addr show wlan0 | sed -nE 's/.* inet ([0-9.]+).*/\1/p' | head -1)
+      [ -n "$ip" ] || erro "o celular está sem Wi-Fi"
+      entrar="join:$ip" ;;
+  esac
+  local comuns=(); for a in "$@"; do case "$a" in PS2_*=*) comuns+=("$a") ;; esac; done
+  APARELHO="$host"; aparelho; abrir PS2_LAN=host PS2_LAN_AUTO=1 "$@" > /dev/null
+  APARELHO="$cliente"; aparelho; abrir "PS2_LAN=$entrar" PS2_LAN_AUTO=1 "${comuns[@]}" > /dev/null
+  trap 'kill $(jobs -p) 2> /dev/null || true' EXIT
+  for a in "$host" "$cliente"; do
+    APARELHO="$a"
+    adb_ logcat -v time -s GuardianGlobe:V | grep --line-buffered -E '\[lan\]|\[crash\]|halted' | sed -u "s/^/$([ "$a" = "$host" ] && echo host || echo cliente): /" &
+  done
+  wait
+}
+
 situacao() {
   local proximo= abi
   marca() { if [ "$1" = 1 ]; then echo "  [x] $2"; else echo "  [ ] $2"; [ -n "$proximo" ] || proximo="$3"; fi; }
@@ -376,12 +405,12 @@ situacao() {
   for abi in x86_64 arm64-v8a; do
     marca "$(sim test -f "$ROOT/build/apk/gotg-$JOGO-$abi.apk")" "APK do jogo para $abi" "$([ $abi = x86_64 ] && echo compilar || echo compilar celular)"
   done
-  echo "  Próximo passo: gotg.sh ${proximo:-igualdade, e depois o LAN (docs/LAN-2-jogadores.md)}"
+  echo "  Próximo passo: gotg.sh ${proximo:-igualdade, e depois lan (docs/LAN-2-jogadores.md)}"
 }
 
 comando="${1:-ajuda}"; [ $# -eq 0 ] || shift
 case "$comando" in
-  preparar|situacao|igualdade|emulador|traduzir|compilar|instalar|registro|controle|rodar|depurar|travou|sincronizar|desempenho|perfil|memoria|demo|ajuda) "$comando" "$@" ;;
+  preparar|situacao|igualdade|lan|emulador|traduzir|compilar|instalar|registro|controle|rodar|depurar|travou|sincronizar|desempenho|perfil|memoria|demo|ajuda) "$comando" "$@" ;;
   jogar-linux) jogar_linux "$@" ;;
   iso) enviar_iso "$@" ;;
   sem-limite) rodar PS2_NO_LIMIT=1 PS2_PERF=1 "$@" ;;

@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="6 6 96 96">
+  <!-- Mesmo desenho do icone do Android (android/app/src/main/res/drawable/icone*.xml), num quadrado arredondado para o Windows. -->
+  <defs>
+    <radialGradient id="fundo" gradientUnits="userSpaceOnUse" cx="54" cy="54" r="70">
+      <stop offset="0" stop-color="#1F7A3A"/><stop offset="0.55" stop-color="#0C3A20"/><stop offset="1" stop-color="#04130B"/>
+    </radialGradient>
+    <linearGradient id="aro" gradientUnits="userSpaceOnUse" x1="30" y1="24" x2="78" y2="84">
+      <stop offset="0" stop-color="#B9C4BD"/><stop offset="0.5" stop-color="#4A524E"/><stop offset="1" stop-color="#1B1F1D"/>
+    </linearGradient>
+    <radialGradient id="globo" gradientUnits="userSpaceOnUse" cx="46" cy="44" r="34">
+      <stop offset="0" stop-color="#D8FF6A"/><stop offset="0.5" stop-color="#6BE02A"/><stop offset="1" stop-color="#1B8A1E"/>
+    </radialGradient>
+    <clipPath id="canto"><rect x="6" y="6" width="96" height="96" rx="20"/></clipPath>
+  </defs>
+  <g clip-path="url(#canto)">
+    <rect x="0" y="0" width="108" height="108" fill="url(#fundo)"/>
+    <path fill="none" stroke="#46CC36" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" d="M0,30h20l8,8M108,30h-20l-8,8M0,78h20l8,-8M108,78h-20l-8,-8M30,0v18l6,6M78,0v18l-6,6M30,108v-18l6,-6M78,108v-18l-6,-6"/>
+  </g>
+  <path fill="url(#aro)" d="M54,21a33,33 0,1 0,0.01 0z"/>
+  <path fill="#050807" d="M54,25.5a28.5,28.5 0,1 0,0.01 0z"/>
+  <path fill="url(#globo)" d="M54,29a25,25 0,1 0,0.01 0z"/>
+  <path fill="none" stroke="#0B4A16" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="M54,29.5c-15,13 -15,36 0,49c15,-13 15,-36 0,-49M54,29.5v49M31,45h46M31,63h46"/>
+  <path fill="#050807" stroke="#8CF03C" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M33,44h42l5,10l-5,10h-42l-5,-10z"/>
+  <path fill="none" stroke="#FFFFFF" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" d="M39,49h5l2,2v1.5l-1.5,1.5l1.5,1.5v1.5l-2,2h-5zM52,51.5l3,-2.5v10M64,49h3l2.5,2.5v5l-2.5,2.5h-3l-2.5,-2.5v-5zM39,54h5"/>
+</svg>

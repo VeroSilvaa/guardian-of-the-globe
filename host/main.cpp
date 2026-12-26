@@ -1,3 +1,6 @@
+#ifdef _WIN32
+#include "update_win.hpp"
+#endif
 #include "crash.hpp"
 #include "ps2/crash.hpp"
 #include "ps2/disc.hpp"
@@ -663,6 +666,7 @@ static std::vector<std::string> start_without_launcher(const char *name) {
     std::wstring file(32768, L'\0');
     file.resize(GetModuleFileNameW(nullptr, file.data(), static_cast<DWORD>(file.size())));
     const fs::path here = fs::path(file).parent_path();
+    if (ps2::host::offer_update(here)) return {};  // a newer version of the fork, and the player chose to update: the updater opens the game again
 #else
     const fs::path here = fs::read_symlink("/proc/self/exe", error).parent_path();
 #endif
@@ -690,6 +694,10 @@ static std::vector<std::string> start_without_launcher(const char *name) {
     const fs::path saves = root / "Saves";
     for (const char *folder : {"vu0", "vu1"}) fs::create_directories(saves / folder, error);
     if (ps2::os::env("PS2_COOP3").empty()) ps2::os::set_env("PS2_COOP3", "1");
+    // The card's own triangle hardware draws the picture (hwdraw.cpp), as on Android: on an Intel UHD 630 (i5-8500T) at 2x the compute
+    // program ran the first stage at ~26% of the game's speed and this at ~99.5%. PS2_GPU_HW=0 goes back.
+    for (const auto &[key, value] : {std::pair<const char *, const char *>{"PS2_GPU_HW", "1"}, {"PS2_GPU_HW_INDEP_MAX", "all"}, {"PS2_GPU_HW_SWITCH_MIN", "0"}})
+        if (ps2::os::env(key).empty()) ps2::os::set_env(key, value);
     if (ps2::os::env("PS2_WINDOW_TITLE").empty()) ps2::os::set_env("PS2_WINDOW_TITLE", "Ben 10: Protector of Earth");
     return {name, "--disc", ps2::os::utf8(iso), "--game-dir", ps2::os::utf8(saves), "--memcard", ps2::os::utf8(saves / "ben10.ps2"), "--quick-dir", ps2::os::utf8(saves), "--window"};
 }

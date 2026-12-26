@@ -20,7 +20,7 @@ enum class Command {
     update, quit,
     button_edit,      // that page: the highlighted line waits for a button (capturing() is true from now on)
     button_defaults,  // that page: put back the default buttons (asked once, like Quit)
-    lan_leave,  // the LAN page, which only says that it is being made
+    lan_leave,  // listed only during a LAN game (host/lan_page.hpp has the rest)
     fullscreen, keys  // not listed: the program's own keys on a PC
 };
 
@@ -51,7 +51,7 @@ class Menu {
 public:
     explicit Menu(bool touch_device) : touch_device_(touch_device) {}
     bool is_open() const { return open_; }
-    void open(bool lan = false);
+    void open(bool lan_game = false);
     void close() { open_ = closing_ = false; }
     void start_closing();            // the panel folds up and leaves; it is still open until closed() says otherwise
     bool moving() const;             // the panel is on its way in or out: draw again, take no input
@@ -68,16 +68,18 @@ public:
     void stop_capture() { capturing_ = false; }
     void draw(int window_width, int window_height, const Values &values, Picture &out);
     // A small panel with one line of text at the top of the window (for a few seconds after the menu is closed: "Saved", "Loaded")
+    // the client of a LAN game, while the host is in the menus: the whole picture is covered
+    static void draw_wait(int window_width, int window_height, bool fill, const std::string &title, const std::string &text, Picture &out);
     static void draw_note(int window_width, int window_height, const std::string &text, Picture &out);
 
 private:
     using Clock = std::chrono::steady_clock;
-    enum class Page { settings, buttons, lan };
+    enum class Page { settings, buttons };
     std::vector<Command> entries() const;
     float elapsed() const;  // ms since the panel started to move
     int count() const;
     bool touch_device_;
-    bool open_ = false, closing_ = false, capturing_ = false;
+    bool open_ = false, closing_ = false, capturing_ = false, lan_game_ = false;
     Page page_ = Page::settings;
     Clock::time_point moved_{};  // the start of the movement; none yet: the next drawing starts it
     bool armed_ = false;  // Quit or the default buttons was chosen once; anything else takes it back

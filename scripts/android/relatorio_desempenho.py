@@ -19,6 +19,7 @@ ADVICE = {
     'CPU-envio-gpu': 'O envio de comandos à GPU lota um núcleo. Teste PS2_GPU_SUBMIT_THREAD=0.',
     'CPU-tiles': 'A divisão da tela em blocos lota um núcleo. Teste PS2_TILE=16.',
     'misto': 'Nenhum componente está lotado sozinho: provável troca de núcleos, processador em frequência baixa ou aquecimento.',
+    'som': 'O jogo mantém a velocidade, mas a fila de som esvaziou: um quadro longo ou o núcleo do som ocupado. Veja quadro_max_ms no mesmo segundo do CSV.',
 }
 
 
@@ -27,7 +28,7 @@ def load(path):
         rows = []
         for row in csv.DictReader(f):
             try:
-                rows.append({k: v if k == 'gargalo' else float(v) for k, v in row.items()})
+                rows.append({k: v if k in ('gargalo', 'fase') else float(v) for k, v in row.items()})
             except (TypeError, ValueError):
                 pass  # a última linha pode ter sido cortada
     # os primeiros segundos compilam os programas de desenho; "parado" é o menu ou a pausa
@@ -71,6 +72,10 @@ def report(path, rows):
     print(f'               núcleo da emulação a {show(s["nucleo_mhz"], " MHz")}; programas de VU interpretados por segundo: {show(s["vu_interpretado"])}')
     print(f'  GPU          {show(s["gpu_pct"], "%")} ocupada, {show(s["gpu_ms_quadro"], " ms", 1)} por quadro')
     print(f'  RAM          {show(s["ram_mb"], " MB")} em média, pico {s["ram_pico"]:.0f} MB; gráficos {show(s["ram_graficos_mb"], " MB")}; troca {show(s["ram_swap_mb"], " MB")}; livre no sistema {show(s["ram_livre_mb"], " MB")}')
+    sound = [r for r in rows if 'som_falha_ms' in r]
+    if sound:
+        print(f'  Som          fila mínima {min(r["som_fila_min_ms"] for r in sound):.0f} ms; falhou em {sum(r["som_falha_ms"] >= 20 for r in sound)} s, esticado em {sum(r["som_esticado_ms"] >= 50 for r in sound)} s'
+              + (f'; CPU {sum(r["cpu_som_pct"] for r in sound) / len(sound):.0f}%' if 'cpu_som_pct' in sound[0] else ''))
     if s['bateria'] >= 0:
         print(f'  Temperatura  bateria até {s["bateria"]:.0f} °C, nível térmico {show(s["termico"])} de 6')
 

@@ -5,7 +5,7 @@
 // that is drawn later; 0x12C4C8 empties the list. The translation calls game_hook() at the start of both (hooks/SLUS_216.61.txt). With the line ours belongs
 // under, a record of ours goes into the list too, and the menu lines that follow move one row down.
 //
-// The game does not know the entry, so its highlight stays on the line above while ours is lit. filter_pad() keeps the presses that belong
+// The game does not know the entry, so its highlight stays on the line above while ours is lit. filter_pads() keeps the presses that belong
 // to the entry. Everything here depends only on the game's memory and on the pad state of the frame, never on the host: a recording plays
 // the same on every machine, and so will two linked ones. The language is the one exception: a line is exchanged as it is drawn, so the list
 // in memory differs. Recordings are therefore made and played in English, and linked machines must agree on the language.
@@ -27,7 +27,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <initializer_list>
+#include <mutex>
 #include <set>
 #include <string>
 #include <string_view>
@@ -56,6 +58,7 @@ constexpr float kRise = 13.0f;     // a line drawn at scale s starts (s - 1) * t
 constexpr std::uint32_t kLine = 0x9F000;  // a translated line on its way into the list: memory of the console's kernel, which is not there
 constexpr float kMainRow = 38.0f, kMainScale = 1.2f;  // the lines of the main menu
 constexpr float kOwnRow = 32.0f, kSmaller = 0.86f;       // the same with our two entries among them: five lines where the game has three
+constexpr float kSaidRow = 23.0f, kSaidScale = 0.72f, kMostWide = 236.0f;  // the LAN page: what is said, and the room in the green field
 constexpr std::uint16_t kUp = 0x10, kDown = 0x40, kLeft = 0x80, kSides = 0xA0, kCross = 0x4000;
 
 struct Screen {
@@ -67,7 +70,8 @@ std::uint32_t g_list = 0;      // counts the lists the game builds (one per pict
 std::uint32_t g_paused = 0;    // the list with the heading "Game Paused"
 std::uint32_t g_main = 0;      // the list with the main menu's lines
 std::atomic<bool> g_want_portuguese{std::getenv("PS2_LANGUAGE") && std::strcmp(std::getenv("PS2_LANGUAGE"), "pt") == 0};  // (for tests without a window)
-struct {
+std::atomic<int> g_shared_language{-1};
+struct OurMenu {
     game_menu::Entry entry = game_menu::Entry::none;  // the first of ours
     int count = 1;                                    // how many are ours: "LAN" and the language stand together
     Screen screen;
@@ -78,9 +82,11 @@ struct {
 } g_menu;
 int g_ours = 0;               // which entry of ours is lit, from 1; 0: none (the game's own highlight is on the line above, or on its way there)
 std::uint64_t g_until = 0;    // the frame by which the game's highlight must have come to the line above ours
+int g_quiet = 0;               // frames after a LAN hand-over in which nothing is pressed: the first ones come without the buttons that are held
 std::uint16_t g_eaten = 0;    // buttons taken from the game until they are let go
 std::uint16_t g_before = 0;   // the buttons and stick directions of the frame before
 std::atomic<game_menu::Entry> g_open{game_menu::Entry::none};
+std::atomic<int> g_open_port{0};  // the controller that chose it
 std::atomic<bool> g_art{false};
 
 float real(std::uint32_t bits) { return std::bit_cast<float>(bits); }
@@ -100,7 +106,7 @@ bool starts(std::uint32_t text, const char *with) {
 }
 
 enum class Card { none, wait, go_on, yes };  // a screen about the card: just hidden, left with Cross, answered with Yes
-struct {
+struct CardScreen {
     Card kind = Card::none;
     std::uint32_t list = 0;
     std::uint64_t since = 0, frame = 0;
@@ -273,6 +279,7 @@ std::string without_accents(const std::string &t) {
 // PS2_LANGUAGE=pt keeps it on in a replay too: a recording made while playing in Portuguese only repeats that way.
 bool portuguese() {
     static const bool asked = std::getenv("PS2_LANGUAGE") && std::strcmp(std::getenv("PS2_LANGUAGE"), "pt") == 0;
+    if (const int shared = g_shared_language.load(std::memory_order_relaxed); shared >= 0) return shared != 0;
     return g_want_portuguese.load(std::memory_order_relaxed) && (asked || (!quick::replaying() && !quick::recording()));
 }
 
@@ -288,7 +295,7 @@ const char *in_portuguese(const std::string &line) {
 
 // The game breaks a paragraph into lines before it gets here. Each of its lines gets the words of the Portuguese one that belong to the
 // same stretch of it, by length.
-struct {
+struct ParagraphAt {
     const Paragraph *now = nullptr;
     std::uint32_t list = 0;
     int done = 0;
@@ -425,11 +432,65 @@ void begin_entries(Cpu &c, game_menu::Entry entry, bool lit, bool first, std::in
     g_art.store(true, std::memory_order_release);
 }
 
+struct {
+    std::mutex lock;
+    std::vector<game_menu::PageLine> lines;
+    std::deque<game_menu::Press> presses;
+    std::uint32_t drawn = 0;       // the list that has them
+    float pulse = kMainScale;      // the size of the game's lit line now
+} g_page;
+
+bool page_on() {
+    if (g_shared_language.load(std::memory_order_relaxed) >= 0) return false;  // a LAN game
+    const std::lock_guard<std::mutex> hold(g_page.lock);
+    return !g_page.lines.empty();
+}
+
+// The page's lines around the point x, y. The first one takes the place of the line the text routine was called with: the others copy its window.
+void draw_page(Cpu &c, float middle, float centre) {
+    const std::uint32_t font = c.r[4].w[0];
+    std::vector<game_menu::PageLine> lines;
+    {
+        const std::lock_guard<std::mutex> hold(g_page.lock);
+        lines = g_page.lines;
+    }
+    float high = 0;
+    for (const auto &l : lines) high += l.entry ? kOwnRow : kSaidRow;
+    float y = centre - high / 2;
+    for (const auto &l : lines) {
+        const float row = l.entry ? kOwnRow : kSaidRow, usual = l.entry ? kMainScale * kSmaller : kSaidScale;
+        std::string text = without_accents(l.text);
+        std::erase(text, '\x0E');
+        const float width = std::max(1.0f, text_width(font, text));
+        const float fits = std::min(usual, kMostWide / width), scale = l.lit ? fits * g_page.pulse / (kMainScale * kSmaller) : fits;
+        float x = middle - width * scale / 2;
+        const float top = y + row / 2 - kRise * scale;
+        // plain pieces, and the lit letter of an address
+        for (std::size_t at = 0; at < l.text.size();) {
+            const bool one = l.text[at] == '\x0E';
+            if (one) ++at;
+            const std::size_t end = one ? std::min(at + 1, l.text.size()) : std::min(l.text.find('\x0E', at), l.text.size());
+            const std::string piece = l.text.substr(at, end - at);
+            const std::uint32_t blue = one || (l.lit && l.text.find('\x0E') == std::string::npos) ? 0x00 : 0x80;
+            append(c, plain(c, piece, x, top, scale, 0x80, 0x80, blue), x, top, scale, 0x80, 0x80, blue);
+            x += text_width(font, without_accents(piece)) * scale;
+            at = end;
+        }
+        y += row;
+    }
+}
+
+struct {
+    bool first_lit = false, main_first = false;
+    std::uint32_t first_font = 0, main_font = 0;
+    float main_y = 0;  // where New Game stands, not lit
+    std::uint64_t cancel = 0;  // the last frame in which Cancel was lit
+} g_hook;
+
 }  // namespace
 
 void game_hook(Cpu &c, std::uint32_t pc) {
-    static bool first_lit = false;
-    static std::uint32_t first_font = 0;
+    auto &[first_lit, main_first, first_font, main_font, main_y, cancel] = g_hook;
     if (pc == kNewList) {
         ++g_list;
         first_font = 0;
@@ -448,18 +509,56 @@ void game_hook(Cpu &c, std::uint32_t pc) {
         first_font = font;
         first_lit = lit;
     }
-    static std::uint32_t main_font = 0;
-    static bool main_first = false;
     if (is(text, "New Game") && real(c.f[14]) > 1.1f && real(c.f[13]) > 150.0f && real(c.f[13]) < 200.0f) {
         g_main = g_list;
         main_font = font;
         main_first = lit;
+        main_y = real(c.f[13]) + (real(c.f[14]) - kMainScale) * kRise;
     }
     const bool main = g_main == g_list && main_font == font && ld8(text) >= 0x20;
+    if (main && lit) g_page.pulse = real(c.f[14]) * kSmaller;
+    if (main && page_on()) {
+        g_menu.known = true;
+        g_menu.frame = frames_run();
+        g_menu.list = 0;
+        if (!is(text, "New Game") && g_page.drawn != g_list) {  // (New Game's own record is in the list, with the window the others copy)
+            g_page.drawn = g_list;
+            const std::uint32_t made = ld32(font);
+            if (made >= kListStart && made < kListStart + kListSize) st8(made + 0x2B, 0);  // New Game itself: not seen
+            const float middle = real(c.f[12]) + text_width(font, read_text(text)) * real(c.f[14]) * 0.5f;
+            const std::uint32_t visible = c.r[7].w[0];
+            draw_page(c, middle, g_hook.main_y + kMainRow + kRise * kMainScale);
+            c.r[7].w[0] = visible;
+            g_art.store(true, std::memory_order_release);
+        }
+        if (!is(text, "New Game")) c.r[5].w[0] = 0;
+        return;
+    }
     if (main) {  // five lines instead of three, around the same middle and closer together
         const float line = is(text, "New Game") ? -1.0f : is(text, "Continue") ? 0.0f : 1.0f;
         resize(c, real(c.f[14]) * kSmaller);
-        c.f[13] = bits(real(c.f[13]) - kMainRow * line + kOwnRow * (line - 1.0f));
+        const bool shared = g_shared_language.load(std::memory_order_relaxed) >= 0;  // a LAN game: three lines, and Cancel in place of Options
+        c.f[13] = bits(real(c.f[13]) - kMainRow * line + kOwnRow * (shared ? line : line - 1.0f));
+        if (shared) {
+            g_menu.known = true;
+            g_menu.frame = frames_run();
+            g_menu.list = g_list;
+            g_menu.count = 0;
+            g_menu.above = g_menu.first = g_menu.followed = g_menu.next = false;
+            g_ours = 0;
+            if (line == 1.0f) {
+                if (lit) cancel = frames_run();
+                const std::string label = portuguese() ? "Cancelar" : "Cancel";
+                const float scale = real(c.f[14]), y = real(c.f[13]);
+                const float x = real(c.f[12]) + (text_width(font, read_text(text)) - text_width(font, label)) * scale * 0.5f;
+                const std::uint32_t blue = lit ? 0x00 : 0x80;
+                append(c, plain(c, label, x, y, scale, 0x80, 0x80, blue), x, y, scale, 0x80, 0x80, blue);
+                c.r[5].w[0] = 0;
+                return;
+            }
+            translate(c);
+            return;
+        }
     }
     if (starts(text, "Game Paused")) {
         g_paused = g_list;
@@ -480,16 +579,39 @@ void game_hook(Cpu &c, std::uint32_t pc) {
 
 namespace game_menu {
 
-void filter_pad(std::uint16_t &buttons, std::uint8_t &left_y, bool replaying) {
+static std::uint16_t directions(std::uint16_t buttons, std::uint8_t left_y) {
+    return static_cast<std::uint16_t>(buttons | (left_y < 0x40 ? kUp : 0) | (left_y > 0xC0 ? kDown : 0));
+}
+
+void filter_pads(std::uint16_t *const (&buttons)[2], std::uint8_t *const (&left_y)[2], bool replaying) {
+    const auto only = [&](std::uint16_t first) {  // the game gets this from the first controller, and nothing else
+        *buttons[0] = first, *buttons[1] = 0;
+        *left_y[0] = *left_y[1] = 0x80;
+    };
     if (g_card.kind != Card::none && g_card.frame + 4 >= frames_run() && frames_run() - g_card.since <= kCardPatience) {
-        buttons = card_buttons();
-        left_y = 0x80;
+        only(card_buttons());
         return;
     }
-    const std::uint16_t held = static_cast<std::uint16_t>(buttons | (left_y < 0x40 ? kUp : 0) | (left_y > 0xC0 ? kDown : 0));
+    const std::uint16_t second = directions(*buttons[1], *left_y[1]), held = directions(*buttons[0], *left_y[0]) | second;
     const std::uint16_t pressed = held & ~g_before;
     g_before = held;
-    g_eaten &= held;
+    if (g_quiet > 0) --g_quiet, g_eaten = 0xFFFF;
+    else g_eaten &= held;
+    if (on_screen() && page_on()) {
+        const std::lock_guard<std::mutex> hold(g_page.lock);
+        using enum Press;
+        constexpr std::pair<std::uint16_t, Press> kKeys[] = {{kUp, up}, {kDown, down}, {kLeft, left}, {0x20, right}, {kCross, choose}, {0x1000, back}, {0x2000, back}, {0x0008, start}};
+        for (const auto &[bit, press] : kKeys)
+            if (pressed & bit && g_page.presses.size() < 16) g_page.presses.push_back(press);
+        g_eaten = held;  // nothing reaches the game, nor when the page closes with a button held
+        // behind the page the game's own light goes up to New Game, where the host then begins
+        only(!g_hook.main_first && frames_run() % 16 < 4 ? kUp : 0);
+        return;
+    }
+    if (g_hook.cancel && g_hook.cancel + 8 >= frames_run() && pressed & kCross) {
+        g_eaten |= kCross;
+        if (!replaying) g_open_port.store(0), g_open.store(Entry::cancel, std::memory_order_release);
+    }
     if (on_screen()) {
         if (g_ours) {
             const Entry chosen = g_menu.entry == Entry::lan && g_ours == 2 ? Entry::language : g_menu.entry;
@@ -505,7 +627,7 @@ void filter_pad(std::uint16_t &buttons, std::uint8_t &left_y, bool replaying) {
                 }
             } else if (pressed & (chosen == Entry::language ? kCross | kSides : kCross)) {
                 g_eaten |= pressed & kCross;
-                if (!replaying) g_open.store(chosen, std::memory_order_release);
+                if (!replaying) g_open_port.store(pressed & second ? 1 : 0), g_open.store(chosen, std::memory_order_release);
             }
             if (g_ours) g_eaten |= held & kSides;
         } else if (g_menu.above && (pressed & kDown)) {
@@ -518,13 +640,45 @@ void filter_pad(std::uint16_t &buttons, std::uint8_t &left_y, bool replaying) {
     } else {
         g_ours = 0;
     }
-    buttons &= static_cast<std::uint16_t>(~g_eaten);
-    if ((g_eaten & kUp && left_y < 0x40) || (g_eaten & kDown && left_y > 0xC0)) left_y = 0x80;
+    for (int p = 0; p < 2; ++p) {
+        *buttons[p] &= static_cast<std::uint16_t>(~g_eaten);
+        if ((g_eaten & kUp && *left_y[p] < 0x40) || (g_eaten & kDown && *left_y[p] > 0xC0)) *left_y[p] = 0x80;
+    }
 }
 
-Entry take_open_request() { return g_open.exchange(Entry::none, std::memory_order_acq_rel); }
+Entry take_open_request(int &port) {
+    const Entry e = g_open.exchange(Entry::none, std::memory_order_acq_rel);
+    port = g_open_port.load();
+    return e;
+}
 bool in_front_end() { return on_screen() && g_paused != g_menu.list; }
 void set_portuguese(bool on) { g_want_portuguese.store(on, std::memory_order_relaxed); }
+void set_page(const std::vector<PageLine> &lines) {
+    const std::lock_guard<std::mutex> hold(g_page.lock);
+    if (lines.empty() || g_page.lines.empty()) g_page.presses.clear();
+    g_page.lines = lines;
+}
+Press take_page_press() {
+    const std::lock_guard<std::mutex> hold(g_page.lock);
+    if (g_page.presses.empty()) return Press::none;
+    const Press p = g_page.presses.front();
+    g_page.presses.pop_front();
+    return p;
+}
+bool speaks_portuguese() { return portuguese(); }
+void set_shared_language(int on) { g_shared_language.store(on, std::memory_order_relaxed); }
+void restart() {
+    g_list = 1;
+    g_paused = g_main = 0;
+    g_menu = {};
+    g_ours = 0;
+    g_until = 0;
+    g_quiet = 20;
+    g_eaten = g_before = 0xFFFF;  // what is held now (the press on Play) is not for the menu that comes: it counts once it was let go
+    g_card = {};
+    g_paragraph = {};
+    g_hook = {};
+}
 bool art_ready() { return g_art.load(std::memory_order_acquire); }
 
 }  // namespace game_menu

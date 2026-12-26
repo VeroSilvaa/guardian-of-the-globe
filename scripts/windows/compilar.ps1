@@ -53,6 +53,20 @@ New-Item -ItemType Directory -Force -Path (Join-Path $pronto 'game') | Out-Null
 $feito = Join-Path $Root 'build\native-ben10'
 Copy-Item -LiteralPath (Join-Path $feito 'ps2run.exe') -Destination (Join-Path $pronto 'Ben 10.exe') -Force
 Get-ChildItem -LiteralPath $feito -Filter *.dll | Copy-Item -Destination $pronto -Force
+# LAN para 2: os dois PCs abrem por este atalho (com o terceiro jogador desligado nos dois)
+$lan = @('@echo off', 'rem Ben 10 em LAN, 2 jogadores. No menu do jogo: LAN. Um cria a sala, o outro entra nela.', 'cd /d "%~dp0"', 'set PS2_COOP3=0', 'start "" "%~dp0Ben 10.exe"')
+[IO.File]::WriteAllLines((Join-Path $pronto 'Ben 10 - LAN.cmd'), $lan, (New-Object Text.UTF8Encoding $false))
+# atualizar.ini: o programa pergunta ao GitHub se o fork tem versao nova (host/update_win.cpp); repositorio, branch e pular continuam como estavam
+$ini = Join-Path $pronto 'atualizar.ini'
+$cfg = [ordered]@{ repositorio = 'VeroSilvaa/guardian-of-the-globe'; branch = 'windows-3-jogadores'; versao = ''; projeto = $Root; pular = '' }
+if (Test-Path -LiteralPath $ini) { foreach ($l in Get-Content -LiteralPath $ini) { if ($l -match '^\s*([^#=]+?)\s*=\s*(.*?)\s*$' -and $cfg.Contains($matches[1])) { $cfg[$matches[1]] = $matches[2] } } }
+$cfg.projeto = $Root
+$git = Join-Path $ToolsDir 'mingit\cmd\git.exe'
+$cfg.versao = if ((Test-Path -LiteralPath (Join-Path $Root '.git')) -and (Test-Path -LiteralPath $git)) { (& $git -C $Root rev-parse HEAD).Trim() }
+              elseif (Test-Path -LiteralPath (Join-Path $Root 'versao.txt')) { (Get-Content -LiteralPath (Join-Path $Root 'versao.txt') -TotalCount 1).Trim() } else { '' }
+$linhas = @('# Ben 10.exe pergunta ao GitHub se ha versao nova deste fork ao abrir (PS2_UPDATE=0 desliga). Escrito por scripts\windows\compilar.ps1.')
+foreach ($k in $cfg.Keys) { $linhas += "$k = $($cfg[$k])" }
+[IO.File]::WriteAllLines($ini, $linhas, (New-Object Text.UTF8Encoding $false))
 Write-Host ''
 Write-Host "Pronto: $pronto" -ForegroundColor Green
 Write-Host 'Coloque a ISO na pasta game de la e abra "Ben 10.exe".'

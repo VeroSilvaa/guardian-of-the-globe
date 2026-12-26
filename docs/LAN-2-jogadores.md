@@ -1,11 +1,96 @@
 # LAN para 2 jogadores
 
-Estado: o item LAN já está no menu principal e abre uma janela que diz "Em desenvolvimento"; a partida em rede ainda não existe. Decisão: **um host e um cliente, sem terceiro jogador**. Atualização de 24/12/2026: se o coop local com 3 for validado (`COOP-3-jogadores.md`), o LAN passa a aceitar um host e dois clientes.
+Estado (26/12/2026): **funciona no Windows**, em dois PCs, e **no Android**, entre dois emuladores e entre celular (ARM) e emulador ou PC Linux (x86).
+
+## Como jogar
+
+1. Os dois PCs precisam da mesma versão do programa e da mesma ISO. Abra `Ben 10 - LAN.cmd` nos dois e, se o Windows perguntar sobre o firewall, permita.
+2. No menu do jogo, **LAN**: um cria a sala, o outro a escolhe na lista e entra.
+3. O host clica em **Jogar** e escolhe Novo Jogo ou Continuar. Na primeira fase, o cliente aperta Start; nas seguintes, já começa jogando.
+4. O progresso é gravado só no cartão do host. F5 e F8 funcionam no host.
+
 
 - Host: jogador 1, porta 0.
 - Cliente: jogador 2, porta 1.
 
-## Como vai funcionar
+## Como ficou no Windows
+
+Fluxo decidido pelo usuário (25/12/2026):
+
+1. No menu principal, **LAN**: Criar Jogo, Entrar no Jogo, Voltar. As páginas são linhas do próprio menu do jogo (`game_menu::set_page`), sem janela por cima.
+2. O cliente **não digita IP**: vê as salas ativas, escolhe uma e entra. O host vê "Jogador conectado" e escolhe **Jogar**.
+3. O host cai no menu do jogo só com **Novo Jogo, Continuar e Cancelar**, com o cursor em Novo Jogo; em Novo Jogo vem a Dificuldade. O cliente vê apenas a janela **Aguarde**, e os botões dele não contam.
+4. A fase começa: o cliente vê só o host, aperta Start e entra. Pausa, "Tirar Jogador 2" e volta são as do coop local.
+5. Se um dos dois sair ou cair (ou o host cancelar), aparece a mensagem e **os dois voltam ao menu inicial**, cada um com o próprio jogo e cartão. O que o host salvou durante a partida fica no cartão dele.
+
+Peças:
+
+| Peça | Onde |
+|---|---|
+| Rede: sala, busca, lockstep, envio do estado, conferência | `runtime/src/lan.cpp`, `runtime/include/ps2/lan.hpp` |
+| Páginas do menu | `host/lan_page.cpp` (textos), `game_menu.cpp` (desenho e botões) |
+| "Aguarde" e avisos | `lan_watch` em `host/window.cpp`, `draw_wait` em `host/quickmenu.cpp` |
+| Entrega e devolução do estado | `lan_service` em `runtime/src/quick_keys.inc` |
+| Controles de todos os jogadores | `lan_pads` em `runtime/src/system.cpp` |
+| Saber se há uma fase rodando | `coop3::in_level` |
+
+- Porta 9160: TCP para sala, estado e cartão; UDP para comandos e busca. O host junta os comandos de todos e devolve o conjunto de cada quadro. Atraso de 2 quadros mais a ida e volta típica: o percentil 75 das últimas 8 medições. A partida espera 12 medições (~1 s, no máximo 2 s), porque as primeiras pegam o Wi-Fi do celular acordando: com elas o atraso ficava em 12 quadros (~200 ms) a partida toda; agora fica em 3 a 5.
+- Ao começar, os dois carregam o mesmo estado, e o que fica fora dele é zerado (`restart()` de `game_menu` e `coop3`). Variável nova nesses arquivos que influa no jogo precisa entrar no `restart()`, ou os lados divergem.
+- Soma de verificação a cada 15 quadros. Se diferir, o registro diz `DIFFERENT` e o host reenvia o estado sozinho.
+- O cliente usa o cartão do host só na memória. O nome do jogador fica em `Saves/lan.ini`.
+
+### Regras
+
+O coop de 3 fica desligado no LAN (`PS2_COOP3=0`, os dois lados têm de concordar): vale o coop de 2 do próprio jogo, e o jogador 2 aparece junto do 1. Saber se há uma fase rodando não depende dele (`coop3::look_for_level`).
+
+Testado entre dois PCs de verdade (placas AMD e Intel, um deles em Wi-Fi), com fases inteiras jogadas: nenhuma diferença entre os dois lados.
+
+Troca de fase: quem jogava a fase anterior já começa a próxima, sem apertar Start (`keep_players` em coop3.cpp, que no LAN roda mesmo com o coop de 3 desligado). Quem saiu pela pausa há mais de 10 s não volta sozinho, e no menu inicial isso é esquecido.
+
+Regra do quick event: quem aperta bola primeiro, junto do ícone, faz o evento sozinho; o outro só assiste, sem ajudar nem atrapalhar. É a regra do próprio jogo. Longe do ícone, a bola é só a esquiva.
+
+Vídeos (`.bik` do `GAME.WAD`): o cliente assiste também; o "Aguarde" fica só para as escolhas do host (`disc::film_reads`, `lan::film`).
+
+### Falta
+
+- Segundo cliente (`kMaxClients` em `lan.cpp`), depois de concluir o modo de 3 jogadores.
+- Android: dois celulares.
+- Windows com Android (plano abaixo).
+
+## Android (1.1.0)
+
+Mesmo código do Windows. O que é próprio do Android:
+
+| Peça | Onde |
+|---|---|
+| Número da versão feito dos fontes (runtime e jogo traduzido), igual em x86, ARM e PC | `cmake/lan_build_id.cmake`, `set_build` em `lan.cpp` |
+| Busca: broadcast a cada segundo e, a cada 3 s, pergunta a cada endereço da rede (/24) | `ask_for_hosts`, `own_addresses` em `lan.cpp` |
+| Wi-Fi sem economia de energia e recebendo broadcast, só durante o LAN | `keepWifi` em `GameActivity.java` |
+| A partida continua ligada com o app fora da tela; o outro vê "Esperando..." | `LanService.java`. Sem ele o Android 15 corta a rede em ~5 s |
+| Nome do jogador: o nome do aparelho | `PS2_DEVICE_NAME`; muda em `saves/lan.ini` |
+
+Dois emuladores abertos no mesmo PC ficam na mesma rede Wi-Fi virtual e se acham pela busca. Emulador e celular: o celular é o host e o emulador recebe o IP dele; `gotg.sh lan <celular> <emulador>` faz isso. Não abra a suíte de testes do PC junto com os emuladores: a placa integrada perde o dispositivo ("Parent device is lost") e os jogos caem.
+
+Provado entre dois emuladores (26/12/2026), sempre com as somas iguais: busca, sala, Novo Jogo, vídeo, entrada do jogador 2, luta, idiomas diferentes, 1x com 2x, perda e atraso simulados, Quick Save e Quick Load do host, sair pelo menu e entrar de novo, minimizar por 20 s.
+
+Provado com um Galaxy A15 (ARM, Wi-Fi) e o emulador ou o PC (x86), em 2x (26/12/2026): `igualdade` com 6000 quadros; celular como host e como cliente, em luta, sem nenhuma diferença; minimizar o celular por 15 s; Quick Save feito no Windows aberto no celular e jogado em LAN, com Quick Save e Quick Load no meio.
+
+Desempenho no A15, luta em 2x: 60 fps com e sem LAN; o LAN não pesa na CPU (emulação a ~60% de um núcleo nos dois casos). O limite é a GPU (~85%). Na CPU, dois programas da VU0 (`vu0_648195200BEADC0A` e `vu0_1A030B47F3F54225`) somam 14 a 19% de tudo: são o melhor alvo para otimizar.
+
+Testes no PC: `python3 scripts/lan/teste.py` (rede) e `scripts/lan/sincronia.py` (fases, chefes, eventos, troca de fase). O caso `chefe`, o único com o coop de 3 ligado, dá sempre 1 alarme nos primeiros 35 quadros, corrigido pelo reenvio; não vale para o LAN, que usa o coop de 2.
+
+## Plano: Windows com Android
+
+Já provado: PC Linux (host) com emulador Android (cliente), 2400 quadros de luta sem diferença. As unidades traduzidas do Windows e as daqui são idênticas (só muda quais programas VU vêm compilados).
+
+1. ~~Validar o ARM~~: feito, `gotg.sh igualdade 6000` diz IGUAL no Galaxy A15.
+2. Recompilar o Windows a partir deste mesmo código. As versões 1.0.0 do Windows usam o número antigo (do próprio arquivo) e são recusadas com "As versões do jogo são diferentes".
+3. No Windows, abrir pelo `Ben 10 - LAN.cmd` (`PS2_COOP3=0`); com o coop de 3 ligado a sala recusa por opções diferentes. A mensagem deveria dizer isso.
+4. Testar os dois sentidos na mesma rede: Windows host e Android cliente, depois o contrário. Firewall do Windows: porta 9160, TCP e UDP. Se o Windows não achar o celular pela busca, levar a ele a pergunta endereço por endereço (hoje só fora do Windows).
+5. Repetir minimizar, Quick Load, troca de fase e uma fase inteira.
+6. Daí em diante as duas plataformas saem do mesmo commit, com o mesmo número de versão.
+
+## Plano original
 
 Os dois aparelhos rodam o jogo inteiro, cada um com a sua ISO. Pela rede passam só os comandos dos controles de cada quadro (lockstep). São poucos bytes por quadro, e cada tela usa a resolução do próprio aparelho.
 
@@ -49,7 +134,7 @@ Decisão: o menu principal ganha **LAN logo abaixo de Continue**:
     LAN
     Options
 
-O fluxo segue a janela COOPERATIVE LAN do projeto `~/Darkwatch-Android`. A aparência é a do Ben 10: fonte, animações, navegação e janelas do próprio jogo.
+O fluxo segue a janela COOPERATIVE LAN do projeto Darkwatch-Android. A aparência é a do Ben 10: fonte, animações, navegação e janelas do próprio jogo.
 
 ### Telas
 

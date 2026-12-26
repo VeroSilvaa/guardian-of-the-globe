@@ -94,13 +94,15 @@ Isto gera a versão limpa, sem depuração. Para usar `depurar` ou `perfil`, com
 
 ### Versões
 - **1.0.0**: 1 ou 2 jogadores no mesmo aparelho, menu em português, traçado pela GPU, limite de FPS e troca de resolução com o jogo aberto. Testada no Samsung A15 em 2x.
-- Próximas atualizações: coop com 3 jogadores e LAN.
+- **1.1.0**: LAN para 2 jogadores, um em cada aparelho. Testada entre dois emuladores e entre um celular e o emulador. O medidor mostra também o som.
+- Próximas atualizações: LAN com Windows e coop com 3 jogadores.
 
 ## 7. LAN: 2 jogadores
 
-Um host e um cliente. O jogo só aceita dois controles, então não há terceiro jogador. O plano está em `docs/LAN-2-jogadores.md`. Antes de começar, este teste precisa passar:
+Um host e um cliente. O jogo só aceita dois controles, então não há terceiro jogador. Os dois precisam da mesma versão do app, da mesma ISO e da mesma rede Wi-Fi. No menu do jogo, **LAN**: um cria, o outro entra e escolhe a sala. Detalhes em `docs/LAN-2-jogadores.md`.
 
-    gotg.sh igualdade
+    gotg.sh igualdade                  # o aparelho calcula o mesmo jogo que o PC?
+    gotg.sh lan <host> <cliente>       # liga dois aparelhos sozinho e mostra o registro (seriais em: adb devices)
 
 ## O que mudou no código
 

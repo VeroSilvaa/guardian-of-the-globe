@@ -4389,7 +4389,9 @@ bool init(Mode m) {
     }
     if (order.empty()) {
 #ifdef _WIN32
-        if (hw::enabled()) {  // PS2_GPU_HW=1: on the one Windows laptop tried the card path ran faster on Vulkan while the painter is faster on Direct3D 12; PS2_GPU_BACKEND still wins.
+        // Without DXC next to the program Direct3D 12 compiles with FXC, which took 63 to 73 s for the programs on an AMD Radeon laptop chip and
+        // held the game for up to 26 s (Vulkan: 2 s, the same pictures). So Vulkan comes first then too.
+        if (hw::enabled() || find_dxc().empty()) {  // PS2_GPU_HW=1: on the one Windows laptop tried the card path ran faster on Vulkan while the painter is faster on Direct3D 12; PS2_GPU_BACKEND still wins.
             order.push_back({WGPUInstanceBackend_Vulkan, "Vulkan"});
             order.push_back({WGPUInstanceBackend_DX12, "Direct3D 12"});
         } else
@@ -4430,7 +4432,7 @@ bool init(Mode m) {
     if (!chosen) return false;
     if (forced) std::fprintf(stderr, "[gpu] graphics API: %s (asked for by PS2_GPU_BACKEND)\n", chosen->name);
     else if (chosen == &order[0] && order.size() > 1) std::fprintf(stderr, "[gpu] graphics API: %s (the default on Windows%s; PS2_GPU_BACKEND=vulkan or dx12 picks)\n", chosen->name,
-                 hw::enabled() ? " with PS2_GPU_HW=1" :
+                 hw::enabled() ? " with PS2_GPU_HW=1" : chosen->backends == WGPUInstanceBackend_Vulkan ? " without DXC" :
                  "");
     else if (order.size() > 1) std::fprintf(stderr, "[gpu] graphics API: %s (%s could not be used, see above)\n", chosen->name, order[0].name);
     if (g_dx12_compiler) std::fprintf(stderr, "[gpu] Direct3D 12 shader compiler: %s (PS2_DX12_COMPILER=fxc|dxc picks)\n", g_dx12_compiler);

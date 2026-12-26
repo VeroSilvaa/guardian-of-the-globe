@@ -23,6 +23,7 @@
 #include "ps2/state.hpp"
 #include "ps2/state_request.hpp"
 #include "ps2/system.hpp"
+#include "ps2/lan.hpp"
 #include "ps2/coop3.hpp"
 #include "ps2/video.hpp"
 
@@ -213,6 +214,63 @@ void pad_init() {
     (void)once;
 }
 
+// The LAN game: this machine's first controller goes to the others, and the game gets the ones of all players, the same on every machine.
+void lan_pads(PadSample (&pads)[3], unsigned &apply) {
+    static bool was = false;
+    if (!lan::playing() && !was) return;
+    apply = 7;  // the whole state in every frame, and once more at the end
+    lan::Pad mine, all[lan::kPlayers];
+    mine.buttons = pads[0].buttons;
+    std::copy(std::begin(pads[0].axes), std::end(pads[0].axes), std::begin(mine.axes));
+    mine.l2 = pads[0].l2, mine.r2 = pads[0].r2;
+    for (int p = 1; p < 3; ++p) {  // one player on each machine: any of its controllers is his, whichever port it was given
+        if (!pads[p].connected) continue;
+        if (pads[p].buttons & ~mine.buttons & 0x0100u) mine.l2 = pads[p].l2;
+        if (pads[p].buttons & ~mine.buttons & 0x0200u) mine.r2 = pads[p].r2;
+        mine.buttons |= pads[p].buttons;
+        for (int a = 0; a < 4; ++a)
+            if (std::abs(pads[p].axes[a] - 0x80) > std::abs(mine.axes[a] - 0x80)) mine.axes[a] = pads[p].axes[a];
+    }
+    was = lan::exchange(g_frames, mine, all);
+    if (!was) return;
+    for (int p = 0; p < 3; ++p) {
+        pads[p].buttons = all[p].connected ? all[p].buttons : 0;
+        for (int a = 0; a < 4; ++a) pads[p].axes[a] = all[p].connected ? all[p].axes[a] : 0x80;
+        pads[p].l2 = all[p].l2, pads[p].r2 = all[p].r2;
+        pads[p].connected = all[p].connected != 0;
+    }
+    // tests, PS2_LAN_WRONG=<frame>: for 20 frames this machine takes player 1 for walking to the right, as if a command had come wrong
+    static const std::uint64_t wrong = std::strtoull(os::env("PS2_LAN_WRONG").c_str(), nullptr, 10);
+    if (wrong && g_frames >= wrong && g_frames < wrong + 20) pads[0].axes[2] = pads[0].axes[2] > 0x80 ? 0x00 : 0xFF;
+    // New Game, Continue, the difficulty: the host chooses, the others wait. Every machine is at the same frame here, so all agree.
+    const bool menus = game_menu::in_front_end() || !coop3::in_level();
+    static bool told = false;
+    if (menus != told) std::fprintf(stderr, "[lan] frame %llu: %s\n", static_cast<unsigned long long>(g_frames), menus ? "the host's menus" : "a level");
+    told = menus;
+    if (menus)
+        for (int p = 1; p < 3; ++p) {
+            pads[p].buttons = 0;
+            std::fill(std::begin(pads[p].axes), std::end(pads[p].axes), 0x80);
+        }
+    // A film (it was read from the disc within the last seconds) is for everybody to see; only the picture depends on it.
+    static const bool films = (disc::find_films(), true);
+    (void)films;
+    static std::uint64_t decoded = 0, last = 0;
+    static bool film = false;
+    if (const std::uint64_t now = disc::film_reads(); now != decoded) decoded = now, last = g_frames;
+    if (const bool on = last && g_frames >= last && g_frames - last < 60; on != film) {
+        film = on;
+        std::fprintf(stderr, "[lan] frame %llu: %s\n", static_cast<unsigned long long>(g_frames), film ? "a film begins" : "the film is over");
+    }
+    const bool plays = coop3::plays(lan::player());
+    static bool asked = false;
+    if (const bool ask = !menus && !plays && !lan::hosting(); ask != asked) {
+        asked = ask;
+        std::fprintf(stderr, "[lan] frame %llu: %s\n", static_cast<unsigned long long>(g_frames), ask ? "Start brings this player in" : "this player needs no Start");
+    }
+    lan::set_in_menus(menus, film, plays);
+}
+
 void latch_pads() {
     PadSample pads[3];
     unsigned apply;
@@ -225,15 +283,21 @@ void latch_pads() {
         apply = g_pad_dirty;
         g_pad_dirty = 0;
     }
+    lan::configure_from_environment(g_frames);
+    lan_pads(pads, apply);
     quick::pads_hook(pads, apply);
     // The game's own menu can have an entry of ours, which takes some presses for itself (game_menu.cpp). It works on the state the game
     // would get, after the recording or the replay, so a replay goes the same way.
-    static PadSample raw = pads[0], given = pads[0];  // (port 1 is plugged in from the start, before the host has said anything)
-    if (apply & 1u) raw = pads[0];
-    pads[0] = raw;
-    game_menu::filter_pad(pads[0].buttons, pads[0].axes[3], quick::replaying());
-    if (!(pads[0] == given)) apply |= 1u;
-    if (apply & 1u) given = pads[0];
+    static PadSample raw[2] = {pads[0], pads[1]}, given[2] = {pads[0], pads[1]};  // (port 1 is plugged in from the start, before the host has said anything)
+    for (int p = 0; p < 2; ++p) {
+        if (apply & (1u << p)) raw[p] = pads[p];
+        pads[p] = raw[p];
+    }
+    game_menu::filter_pads({&pads[0].buttons, &pads[1].buttons}, {&pads[0].axes[3], &pads[1].axes[3]}, quick::replaying());
+    for (int p = 0; p < 2; ++p) {
+        if (!(pads[p] == given[p])) apply |= 1u << p;
+        if (apply & (1u << p)) given[p] = pads[p];
+    }
     for (int p = 0; p < 2; ++p) {
         if (!(apply & (1u << p))) continue;
         iop::sio2::set_buttons(p, pads[p].buttons);
@@ -247,7 +311,11 @@ void latch_pads() {
         if (apply & 4u) third = pads[2];
         coop3::set_pad(third.buttons, third.axes, third.connected);
         coop3::frame();
+    } else if (lan::playing()) {
+        coop3::look_for_level(game_menu::in_front_end());
     }
+    coop3::watch(g_frames);
+    coop3::diary(g_frames);
 }
 
 void time_frames() {
@@ -629,6 +697,7 @@ bool save_state(const std::string &path) {
 }
 
 bool load_state(const std::uint8_t *data, std::size_t size) {
+    if (coop3::on()) coop3::start();  // a save made with three players can be inside a call of its functions (missing code at 0xC1000)
     try {
         state::Reader r(data, size);
         machine_state(r);
@@ -671,10 +740,11 @@ int replay_status() { return 0; }
 void record_begin_run() {}
 void quick_request(QuickKey) {}
 bool quick_notice(QuickNotice &) { return false; }
-void quick_watchdog() {}
+void quick_watchdog(bool) {}
 std::string quick_folder(const char *) { return {}; }
 std::string recording_name() { return {}; }
 void keep_recording() {}
+void quick_slow_save(const std::string &) {}
 std::string quick_newest_state() { return {}; }
 #endif
 
@@ -1215,7 +1285,16 @@ void set_pad_connected(int pad, bool connected) {
 }
 // For tests without a running emulation (host/pad_test.cpp): take over the host's pad state now, as the next frame boundary would.
 void latch_pads_now() { latch_pads(); }
-std::uint16_t pad_rumble(int pad) { return iop::sio2::rumble(pad); }
+std::uint16_t pad_rumble(int pad) {
+    if (pad == 2 && !lan::playing()) {  // player 3: its own (coop3), and a shake of the scene, which the game gives both ports at once
+        if (!coop3::on()) return 0;
+        const std::uint16_t own = coop3::rumble(), a = iop::sio2::rumble(0), b = iop::sio2::rumble(1);
+        const std::uint16_t scene = (a >> 8) >= 16 && (b >> 8) >= 16 ? std::min(a, b) : 0;
+        return std::max(own, scene);
+    }
+    if (lan::playing()) pad = lan::player();  // each machine has one player, with any of its controllers
+    return iop::sio2::rumble(pad);
+}
 void set_audio_sink(std::function<void(const std::int16_t *, std::size_t)> sink) { iop::spu2::set_sink(std::move(sink)); }
 
 

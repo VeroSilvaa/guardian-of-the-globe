@@ -100,3 +100,7 @@ settings.json
 /third_party/SDL2-src/
 /third_party/wgpu-native-android/
 /downloads/
+
+# fork Windows: registros do Compilar.cmd
+/compilar.log
+/versao.txt

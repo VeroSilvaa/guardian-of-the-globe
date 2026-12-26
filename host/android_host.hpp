@@ -16,6 +16,7 @@ bool meter();
 void set_touch_controls(bool on);
 void set_meter(bool on);
 void menu_shown(bool on);  // the on-screen buttons step aside while the quick menu is up
+void keep_wifi(bool on);    // during the LAN: no power saving, and broadcasts come in
 void look_for_update(bool portuguese);  // a newer APK in the B10 folder (Updater.java); its answers come through take_note
 bool take_note(std::string &text);
 

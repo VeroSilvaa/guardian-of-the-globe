@@ -77,6 +77,8 @@ struct Card {
     std::mutex lock;
     std::atomic<bool> dirty{false};
     std::atomic<std::uint32_t> quiet{0};  // frames since the last change; the file is written after 50
+    std::atomic<bool> borrowed{false};  // `data` is the LAN host's card: never written to this machine's file
+    std::vector<std::uint8_t> own;      // this machine's card meanwhile
     std::uint64_t reads = 0, writes = 0, erases = 0, reported = 0;  // pages read, pages written, blocks erased (one line at the end of the run)
 };
 
@@ -781,7 +783,7 @@ void test_hook(Card &c) {
 // the file is not written at all and keeps the last whole card.
 void write_card(bool hurry) {
     Card &c = g_card;
-    if (!c.present || !c.dirty || c.file.empty()) return;
+    if (!c.present || !c.dirty || c.file.empty() || c.borrowed) return;
     std::unique_lock<std::mutex> hold(c.lock, std::defer_lock);
     if (!hurry) hold.lock();
     else
@@ -790,7 +792,7 @@ void write_card(bool hurry) {
         std::fprintf(stderr, "[mc] the card is busy, so %s is not written now; it keeps the card written last\n", c.file.c_str());
         return;
     }
-    if (!c.dirty.exchange(false)) return;  // another thread wrote it in the meantime
+    if (c.borrowed || !c.dirty.exchange(false)) return;  // another thread wrote it in the meantime
     c.quiet = 0;
     if (!write_card_file(c, hurry)) {
         static bool complained = false;
@@ -835,7 +837,7 @@ void flush_cards_now(bool hurry) {
 // the copy could not be written.
 int save_card_after_crash(const char **where) {
     Card &c = g_card;
-    if (!c.present || !c.dirty || c.crash_file.empty()) return 0;
+    if (!c.present || !c.dirty || c.crash_file.empty() || c.borrowed) return 0;
     std::unique_lock<std::mutex> hold(c.lock, std::defer_lock);
     for (int i = 0; i < 100 && !hold.try_lock(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
     if (!hold.owns_lock()) return 2;
@@ -855,6 +857,24 @@ bool card_image(std::vector<std::uint8_t> &out, bool wait) {
         for (int i = 0; i < 40 && !hold.try_lock(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
     if (!hold.owns_lock()) return false;
     out = c.data;
+    return true;
+}
+
+bool borrow_card(const std::vector<std::uint8_t> *image) {
+    Card &c = g_card;
+    if (image && !c.borrowed) write_card(false);  // a save of a moment ago
+    const std::lock_guard<std::mutex> hold(c.lock);
+    if (image) {
+        if (!c.present || image->size() != c.data.size()) return false;
+        if (!c.borrowed) c.own = c.data;
+        c.data = *image;
+        c.borrowed = true;
+    } else if (c.borrowed) {
+        c.data.swap(c.own);
+        std::vector<std::uint8_t>().swap(c.own);
+        c.dirty = false;
+        c.borrowed = false;
+    }
     return true;
 }
 
@@ -967,6 +987,7 @@ namespace ps2 {
 void flush_memory_card(bool hurry) { iop::sio2::flush_cards_now(hurry); }
 
 bool memory_card_image(std::vector<std::uint8_t> &out, bool wait) { return iop::sio2::card_image(out, wait); }
+bool borrow_memory_card(const std::vector<std::uint8_t> *image) { return iop::sio2::borrow_card(image); }
 
 // The crash path of the host (host/main.cpp declares it; see save_card_after_crash above for what it does and returns).
 int save_memory_card_after_crash(const char **where) { return iop::sio2::save_card_after_crash(where); }

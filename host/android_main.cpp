@@ -110,6 +110,10 @@ void menu_shown(bool on) {
     with_activity("menuShown", "(Z)V", [&](JNIEnv *env, jobject activity, jmethodID id) { env->CallVoidMethod(activity, id, static_cast<jboolean>(on)); });
 }
 
+void keep_wifi(bool on) {
+    with_activity("keepWifi", "(Z)V", [&](JNIEnv *env, jobject activity, jmethodID id) { env->CallVoidMethod(activity, id, static_cast<jboolean>(on)); });
+}
+
 void look_for_update(bool portuguese) {
     with_activity("update", "(Z)V", [&](JNIEnv *env, jobject activity, jmethodID id) { env->CallVoidMethod(activity, id, static_cast<jboolean>(portuguese)); });
 }

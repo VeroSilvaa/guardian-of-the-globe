@@ -17,7 +17,7 @@ using Clock = std::chrono::steady_clock;
 
 constexpr std::size_t kKeepQuick = 20;           // quick saves kept in the states folder
 constexpr std::size_t kReportLines = 300;        // lines of the log in a report
-constexpr unsigned kSave = 1, kLoad = 2, kReport = 4, kHang = 8;  // kHang: only for tests, see test_keys()
+constexpr unsigned kSave = 1, kLoad = 2, kReport = 4, kHang = 8, kSlow = 16;  // kHang: only for tests, see test_keys(); kSlow: quick_slow_save
 constexpr std::int64_t kGiveUpMs = 4000;         // a request the emulation has not answered in this time is dropped (the game hangs)
 
 std::atomic<unsigned> g_requests{0};
@@ -193,7 +193,7 @@ Worker &worker() {
 // The machine can only be written out between two interrupt handlers of the game (state.cpp in kernel.cpp says so). A frame boundary
 // is that almost always; when it is not, the key is tried again at the next frame, for a second.
 constexpr int kTries = 60;
-int g_tries[3] = {};
+int g_tries[4] = {};  // save, load, report, slow place
 
 enum class Serialized { done, busy, failed };
 
@@ -421,10 +421,32 @@ void pads_hook(PadSample (&pads)[3], unsigned &apply) {
     g_rec.first = false;
 }
 
+bool g_lan_entered = false;  // a state was handed over: a new chain of checkpoints
+
 bool replaying() { return g_rep.active && !g_rep.finished; }
 bool recording() { return g_rec.file && !g_options.record_path.empty(); }  // asked for with --record; the one of every run for reports does not count
 
+// the LAN game: the same checkpoints, compared between the machines (lan.cpp)
+// Returns the frame's digest, so that the recording of the same frame does not read the memory again; 0: none made.
+std::uint64_t lan_check() {
+    static std::uint64_t chain = 0, last = 0;
+    if (!lan::playing()) {
+        last = 0;
+        return 0;
+    }
+    if (last + 1 != g_frames || g_lan_entered) chain = 0;
+    g_lan_entered = false;
+    last = g_frames;
+    static const std::uint64_t broken = std::strtoull(os::env("PS2_LAN_BREAK").c_str(), nullptr, 10);  // tests: this side's game goes another way
+    if (broken && g_frames == broken) st32(0xF0000, 0x12345678);
+    const std::uint64_t digest = frame_digest();
+    chain = mix(chain, digest);
+    if (g_frames % kCheckEvery == 0) lan::check(g_frames, static_cast<std::uint32_t>(chain ^ (chain >> 32)));
+    return digest;
+}
+
 void frame_check() {
+    const std::uint64_t made = lan_check();
     if (g_rep.active) {
         if (g_rep.finished) return;
         g_rep.chain = mix(g_rep.chain, frame_digest());
@@ -457,7 +479,7 @@ void frame_check() {
     }
     if (!g_rec.file) return;
     g_rec.last_frame = g_frames;
-    g_rec.chain = mix(g_rec.chain, frame_digest());
+    g_rec.chain = mix(g_rec.chain, made ? made : frame_digest());
     if (g_frames % kCheckEvery == 0) {
         char line[48];
         std::snprintf(line, sizeof line, "h %llu %08x\n", static_cast<unsigned long long>(g_frames), static_cast<unsigned>(g_rec.chain ^ (g_rec.chain >> 32)));
@@ -656,8 +678,81 @@ void save() {
     });
 }
 
+// ---- the states of the places that hold the game back (host/perfmon.cpp, quick_slow_save) ----
+// states/gargalos/<name>.state and its card copy: one for each place, written when the place begins, so a test starts at that moment
+// (--load-state, with --memcard of a copy of the .ps2). Apart from the quick saves, so F8 and their pruning never touch them; the
+// recording of the run goes on as it was. About 50 MB each with the card copy: the newest kKeepSlow stay.
+constexpr std::size_t kKeepSlow = 10;
+std::mutex g_slow_lock;
+std::string g_slow_name;  // the one asked for (g_slow_lock)
+
+fs::path slow_dir() { return states_dir() / "gargalos"; }
+
+void prune_slow() {
+    std::vector<std::pair<fs::file_time_type, fs::path>> found;
+    std::error_code error;
+    for (fs::directory_iterator it(slow_dir(), error), end; !error && it != end; it.increment(error)) {
+        const std::string name = os::utf8(it->path().filename());
+        if (name.size() > 6 && name.compare(name.size() - 6, 6, ".state") == 0) {
+            std::error_code time_error;
+            found.emplace_back(fs::last_write_time(it->path(), time_error), it->path());
+        }
+    }
+    std::sort(found.begin(), found.end());
+    for (std::size_t i = 0; i + kKeepSlow < found.size(); ++i) {
+        fs::remove(found[i].second, error);
+        fs::remove(with_suffix(found[i].second, ".ps2"), error);
+    }
+}
+
+void slow_save() {
+    std::string name;
+    {
+        const std::lock_guard<std::mutex> hold(g_slow_lock);
+        name.swap(g_slow_name);
+    }
+    if (name.empty()) name = "gargalo_" + stamp() + "_" + frame_text();
+    const fs::path dir = slow_dir();
+    std::error_code error;
+    fs::create_directories(dir, error);
+    state::Writer w;
+    std::string why;
+    switch (serialize(w, why)) {
+    case Serialized::busy:
+        if (retry_later(kSlow, 3)) {
+            const std::lock_guard<std::mutex> hold(g_slow_lock);
+            if (g_slow_name.empty()) g_slow_name = name;
+            return;
+        }
+        [[fallthrough]];
+    case Serialized::failed:
+        g_tries[3] = 0;
+        std::fprintf(stderr, "[gargalo] the state of the place was not saved: %s\n", why.c_str());
+        return;
+    case Serialized::done: break;
+    }
+    g_tries[3] = 0;
+    std::vector<std::uint8_t> card;
+    const bool has_card = memory_card_image(card, true);
+    const fs::path file = dir / (name + ".state");
+    worker().post([file, bytes = std::move(w.out), card = std::move(card), has_card]() {
+        std::string why;
+        if (!write_whole(file, bytes.data(), bytes.size(), why)) {
+            std::fprintf(stderr, "[gargalo] the state of the place was not written: %s\n", why.c_str());
+            return;
+        }
+        if (has_card && !write_whole(with_suffix(file, ".ps2"), card.data(), card.size(), why)) std::fprintf(stderr, "[gargalo] the card copy was not written: %s\n", why.c_str());
+        prune_slow();
+        std::fprintf(stderr, "[gargalo] state of the place: %s (%s)\n", os::utf8(file).c_str(), megabytes(bytes.size()).c_str());
+    });
+}
+
 // The window thread plays the audio queue, which still holds the sound from before the load; it clears it when it sees the notice.
 void load() {
+    if (lan::playing() && !lan::hosting()) {
+        notice(4, "Only the host can load in a LAN game");
+        return;
+    }
     worker().drain(10000);  // a save made a moment ago must be in the folder
     const std::vector<fs::path> all = quick_states();
     if (all.empty()) {
@@ -691,6 +786,7 @@ void load() {
         return;
     }
     g_resumed = true;
+    if (lan::hosting()) lan::resync("the host loaded a state");
     record_for_state(file, CardAt::own);  // a new recording from this state; the card is the one in use now, not the copy beside the state
     std::fprintf(stderr, "[state] quick load %s (frame %llu)\n", os::utf8(file).c_str(), static_cast<unsigned long long>(g_frames));
     const std::string note = card_note(file);
@@ -1013,17 +1109,120 @@ bool vblank_tick() {
             }
             if (g_requests.fetch_or(k.bits) == 0) g_asked_at.store(now_ms());
         }
-    return g_requests.load(std::memory_order_relaxed) != 0;
+    return g_requests.load(std::memory_order_relaxed) != 0 || lan::wanted() != lan::Want::none;
+}
+
+// ---- the LAN game (ps2/lan.hpp) ----
+//
+// The host's state goes to the client, and the host loads it too: what the state does not hold (where the search for scripts is, the motors' set-up,
+// the highlight of our menu entries) then begins the same on both. The client keeps its own game and card meanwhile and gets them back at the end.
+struct {
+    bool kept = false;
+    std::vector<std::uint8_t> state;
+    std::uint64_t rtc = 0;
+    int pace = 1;
+} g_lan_own;
+
+void lan_enter(const std::vector<std::uint8_t> &state) {
+    record_stop();  // (a recording would not repeat the hand-over)
+    game_menu::restart();
+    coop3::restart();
+    if (coop3::on()) coop3::start();
+    iop::sio2::set_connected(0, true);
+    iop::sio2::set_connected(1, false);
+    state::Reader r(state.data(), state.size());
+    machine_state(r);
+    g_resumed = true;
+    g_lan_entered = true;
+}
+
+void lan_service() {
+    std::string why;
+    const lan::Want want = lan::wanted();
+    if (want == lan::Want::none) return;
+    static int tries = 0;
+    const auto later = [&](Serialized result) {  // in an interrupt handler: at the next frame (vblank_tick asks again)
+        if (result == Serialized::busy && ++tries < kTries) return true;
+        tries = 0;
+        if (result != Serialized::done) {
+            std::fprintf(stderr, "[lan] the state cannot be made: %s\n", why.c_str());
+            lan::leave();
+        }
+        return result != Serialized::done;
+    };
+    try {
+        if (want == lan::Want::share) {
+            pin_rtc();
+            state::Writer w;
+            if (later(serialize(w, why))) return;
+            if (!g_lan_own.kept) g_lan_own = {true, w.out, g_options.rtc_epoch, kernel::pace_every()};
+            lan::Shared s;
+            s.frame = g_frames;
+            s.rtc = g_options.rtc_epoch;
+            s.pace = static_cast<std::uint8_t>(kernel::pace_every());
+            s.portuguese = game_menu::speaks_portuguese();
+            s.pal = g_options.pal;
+            s.state = std::move(w.out);
+            memory_card_image(s.card, true);
+            game_menu::set_shared_language(s.portuguese);
+            lan_enter(s.state);
+            if (!lan::share(s)) game_menu::set_shared_language(-1);
+        } else if (want == lan::Want::take) {
+            if (!g_lan_own.kept) {
+                state::Writer w;
+                if (later(serialize(w, why))) return;
+                g_lan_own.state = std::move(w.out);
+                g_lan_own.rtc = g_options.rtc_epoch;
+                g_lan_own.pace = kernel::pace_every();
+                g_lan_own.kept = true;
+            }
+            lan::Shared s;
+            bool ok = lan::take(s);
+            if (ok && !borrow_memory_card(&s.card)) {
+                std::fprintf(stderr, "[lan] this machine has no memory card to put the host's into\n");
+                ok = false;
+            }
+            if (ok) {
+                g_options.rtc_epoch = s.rtc;
+                if (kernel::pace_every() != s.pace) kernel::pace_setup(s.pace, "as the LAN host");
+                game_menu::set_shared_language(s.portuguese);
+                lan_enter(s.state);
+            }
+            lan::taken(ok);
+        } else {
+            if (g_lan_own.kept) {
+                borrow_memory_card(nullptr);
+                g_options.rtc_epoch = g_lan_own.rtc;
+                if (kernel::pace_every() != g_lan_own.pace) kernel::pace_setup(g_lan_own.pace, "as before the LAN game");
+                game_menu::set_shared_language(-1);
+                lan_enter(g_lan_own.state);
+                g_lan_own.kept = false;
+                std::vector<std::uint8_t>().swap(g_lan_own.state);
+                std::fprintf(stderr, "[lan] back in this machine's own game, frame %llu\n", static_cast<unsigned long long>(g_frames));
+            }
+            lan::restored();
+        }
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "[lan] a state could not be loaded: %s\n", e.what());
+        if (g_lan_own.kept && want == lan::Want::take) {
+            lan::taken(false);  // the own game comes back at the next frame
+        } else {
+            lan::leave();
+            halt("a LAN state could not be loaded");
+        }
+    }
 }
 
 // on the emulation thread, at the safe point
 void service() {
+    lan_service();
     const unsigned want = g_requests.exchange(0);
     if (!want) return;
     const auto start = Clock::now();
     if (want & kReport) report(false);
     if (want & kSave) save();
     if (want & kLoad) load();
+    if (want & kSlow) slow_save();
     std::fprintf(stderr, "[keys] the game stood still for %.0f ms\n", std::chrono::duration<double, std::milli>(Clock::now() - start).count());
 }
 
@@ -1114,7 +1313,8 @@ void quick_request(QuickKey key) {
         }
         quick::g_shot_wanted = true;
     }
-    if (quick::g_requests.fetch_or(bit) == 0) quick::g_asked_at.store(quick::now_ms());
+    // a new kind of request starts the time again, also with another one waiting (a save of a slow place asked while the quick menu held the game)
+    if (!(quick::g_requests.fetch_or(bit) & bit)) quick::g_asked_at.store(quick::now_ms());
     quick::notice(0, text);
 }
 
@@ -1128,9 +1328,14 @@ bool quick_notice(QuickNotice &out) {
 
 // The window thread calls this in its loop. A request that the emulation does not answer for a few seconds means the game hangs
 // inside the runner: the report is then written from here (without a save state), which is the case F9 matters most in.
-void quick_watchdog() {
+void quick_watchdog(bool held) {
     static std::int64_t last_call = 0;
     const std::int64_t now = quick::now_ms();
+    if (held) {  // the quick menu holds the game: no hang, the time starts when it lets go
+        last_call = now;
+        if (quick::g_requests.load(std::memory_order_relaxed)) quick::g_asked_at.store(now);
+        return;
+    }
     // a window that was dragged or blocked stops the game as well; that is not a hang, so the time starts again
     const bool stalled = last_call && now - last_call > 1000;
     last_call = now;
@@ -1152,4 +1357,13 @@ std::string quick_newest_state() {
 
 std::string recording_name() { return quick::g_rec.file ? os::utf8(quick::g_rec.path.filename()) + " " + quick::g_rec.recorded : std::string(); }
 void keep_recording() { quick::g_keep_recording = true; }
+void quick_slow_save(const std::string &name) {
+    static const bool off = os::env("PS2_SLOW_STATES") == "0";
+    if (off || lan::playing()) return;  // (each stops the game for 0.2 s, for all players)
+    {
+        const std::lock_guard<std::mutex> hold(quick::g_slow_lock);
+        quick::g_slow_name = name;
+    }
+    if (quick::g_requests.fetch_or(quick::kSlow) == 0) quick::g_asked_at.store(quick::now_ms());
+}
 std::string quick_folder(const char *kind) { return os::utf8(quick::base_dir() / kind); }
