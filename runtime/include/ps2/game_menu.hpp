@@ -7,10 +7,11 @@
 
 namespace ps2::game_menu {
 
-// The pad state the game is about to get (emulation thread, once per frame): our entry takes the presses that are meant for it.
-void filter_pad(std::uint16_t &buttons, std::uint8_t &left_y, bool replaying);
+// The state of both controllers the game is about to get (emulation thread, once per frame): our entry takes the presses that are meant for it,
+// from either one, as the game's own menus do.
+void filter_pads(std::uint16_t *const (&buttons)[2], std::uint8_t *const (&left_y)[2], bool replaying);
 enum class Entry { none, settings, lan, language, cancel };  // cancel: in a LAN game, whose main menu is New Game, Continue and Cancel
-Entry take_open_request();  // the host asks: which of our entries was chosen? (once)
+Entry take_open_request(int &port);  // the host asks: which of our entries was chosen, and with which controller (0, 1)? (once)
 bool in_front_end();        // one of the menus outside the levels is on the screen; asked while the game waits
 void set_portuguese(bool on);
 bool speaks_portuguese();   // the lines are exchanged now

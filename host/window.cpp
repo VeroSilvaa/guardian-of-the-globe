@@ -1135,8 +1135,10 @@ void menu_paint(bool show_again = true) {
         v.note = g_key_note;
         g_menu.draw(w, h, v, g_menu_picture);
     } else if (g_lan.cover) {
+        if (!gameart::art().fonts() || gameart::art().frame.empty()) gameart::look();
         quickmenu::Menu::draw_wait(w, h, ps2::fill_screen(), say("Please Wait", "Aguarde"), g_note_text.empty() ? g_lan.host + say(" is choosing", " est\u00e1 escolhendo") : g_note_text, g_menu_picture);
     } else {
+        if (!gameart::art().fonts() || gameart::art().frame.empty()) gameart::look();  // a state was loaded before the main menu had been seen
         quickmenu::Menu::draw_note(w, h, g_note_text, g_menu_picture);
     }
     const quickmenu::Picture &p = g_menu_picture;
@@ -1716,11 +1718,12 @@ void poll() {
     if (ps2::coop3::on()) poll_port(2);
     show_notice();
     lan_watch();
-    if (const auto entry = ps2::game_menu::take_open_request(); entry != ps2::game_menu::Entry::none) {
+    int port = 0;
+    if (const auto entry = ps2::game_menu::take_open_request(port); entry != ps2::game_menu::Entry::none) {
         using ps2::game_menu::Entry;
-        // during a LAN game every machine sees player 1's presses: they are the host's, and the language is one for all
+        // during a LAN game every machine sees everybody's presses: the one whose player chose it answers, and the language is one for all
         const bool shared = ps2::lan::status().playing;
-        if (shared && ps2::lan::player() != 0) (void)0;
+        if (shared && ps2::lan::player() != port) (void)0;
         else if (entry == Entry::cancel) ps2::lan::leave();  // both go back to their own main menu
         else if (entry == Entry::lan && !shared) g_lan.page.open();
         else if (entry == Entry::lan || entry == Entry::settings)  // in a LAN game: the panel has the line that ends it

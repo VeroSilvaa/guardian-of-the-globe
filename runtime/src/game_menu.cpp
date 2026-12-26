@@ -5,7 +5,7 @@
 // that is drawn later; 0x12C4C8 empties the list. The translation calls game_hook() at the start of both (hooks/SLUS_216.61.txt). With the line ours belongs
 // under, a record of ours goes into the list too, and the menu lines that follow move one row down.
 //
-// The game does not know the entry, so its highlight stays on the line above while ours is lit. filter_pad() keeps the presses that belong
+// The game does not know the entry, so its highlight stays on the line above while ours is lit. filter_pads() keeps the presses that belong
 // to the entry. Everything here depends only on the game's memory and on the pad state of the frame, never on the host: a recording plays
 // the same on every machine, and so will two linked ones. The language is the one exception: a line is exchanged as it is drawn, so the list
 // in memory differs. Recordings are therefore made and played in English, and linked machines must agree on the language.
@@ -86,6 +86,7 @@ int g_quiet = 0;               // frames after a LAN hand-over in which nothing 
 std::uint16_t g_eaten = 0;    // buttons taken from the game until they are let go
 std::uint16_t g_before = 0;   // the buttons and stick directions of the frame before
 std::atomic<game_menu::Entry> g_open{game_menu::Entry::none};
+std::atomic<int> g_open_port{0};  // the controller that chose it
 std::atomic<bool> g_art{false};
 
 float real(std::uint32_t bits) { return std::bit_cast<float>(bits); }
@@ -578,13 +579,20 @@ void game_hook(Cpu &c, std::uint32_t pc) {
 
 namespace game_menu {
 
-void filter_pad(std::uint16_t &buttons, std::uint8_t &left_y, bool replaying) {
+static std::uint16_t directions(std::uint16_t buttons, std::uint8_t left_y) {
+    return static_cast<std::uint16_t>(buttons | (left_y < 0x40 ? kUp : 0) | (left_y > 0xC0 ? kDown : 0));
+}
+
+void filter_pads(std::uint16_t *const (&buttons)[2], std::uint8_t *const (&left_y)[2], bool replaying) {
+    const auto only = [&](std::uint16_t first) {  // the game gets this from the first controller, and nothing else
+        *buttons[0] = first, *buttons[1] = 0;
+        *left_y[0] = *left_y[1] = 0x80;
+    };
     if (g_card.kind != Card::none && g_card.frame + 4 >= frames_run() && frames_run() - g_card.since <= kCardPatience) {
-        buttons = card_buttons();
-        left_y = 0x80;
+        only(card_buttons());
         return;
     }
-    const std::uint16_t held = static_cast<std::uint16_t>(buttons | (left_y < 0x40 ? kUp : 0) | (left_y > 0xC0 ? kDown : 0));
+    const std::uint16_t second = directions(*buttons[1], *left_y[1]), held = directions(*buttons[0], *left_y[0]) | second;
     const std::uint16_t pressed = held & ~g_before;
     g_before = held;
     if (g_quiet > 0) --g_quiet, g_eaten = 0xFFFF;
@@ -597,13 +605,12 @@ void filter_pad(std::uint16_t &buttons, std::uint8_t &left_y, bool replaying) {
             if (pressed & bit && g_page.presses.size() < 16) g_page.presses.push_back(press);
         g_eaten = held;  // nothing reaches the game, nor when the page closes with a button held
         // behind the page the game's own light goes up to New Game, where the host then begins
-        buttons = !g_hook.main_first && frames_run() % 16 < 4 ? kUp : 0;
-        left_y = 0x80;
+        only(!g_hook.main_first && frames_run() % 16 < 4 ? kUp : 0);
         return;
     }
     if (g_hook.cancel && g_hook.cancel + 8 >= frames_run() && pressed & kCross) {
         g_eaten |= kCross;
-        if (!replaying) g_open.store(Entry::cancel, std::memory_order_release);
+        if (!replaying) g_open_port.store(0), g_open.store(Entry::cancel, std::memory_order_release);
     }
     if (on_screen()) {
         if (g_ours) {
@@ -620,7 +627,7 @@ void filter_pad(std::uint16_t &buttons, std::uint8_t &left_y, bool replaying) {
                 }
             } else if (pressed & (chosen == Entry::language ? kCross | kSides : kCross)) {
                 g_eaten |= pressed & kCross;
-                if (!replaying) g_open.store(chosen, std::memory_order_release);
+                if (!replaying) g_open_port.store(pressed & second ? 1 : 0), g_open.store(chosen, std::memory_order_release);
             }
             if (g_ours) g_eaten |= held & kSides;
         } else if (g_menu.above && (pressed & kDown)) {
@@ -633,11 +640,17 @@ void filter_pad(std::uint16_t &buttons, std::uint8_t &left_y, bool replaying) {
     } else {
         g_ours = 0;
     }
-    buttons &= static_cast<std::uint16_t>(~g_eaten);
-    if ((g_eaten & kUp && left_y < 0x40) || (g_eaten & kDown && left_y > 0xC0)) left_y = 0x80;
+    for (int p = 0; p < 2; ++p) {
+        *buttons[p] &= static_cast<std::uint16_t>(~g_eaten);
+        if ((g_eaten & kUp && *left_y[p] < 0x40) || (g_eaten & kDown && *left_y[p] > 0xC0)) *left_y[p] = 0x80;
+    }
 }
 
-Entry take_open_request() { return g_open.exchange(Entry::none, std::memory_order_acq_rel); }
+Entry take_open_request(int &port) {
+    const Entry e = g_open.exchange(Entry::none, std::memory_order_acq_rel);
+    port = g_open_port.load();
+    return e;
+}
 bool in_front_end() { return on_screen() && g_paused != g_menu.list; }
 void set_portuguese(bool on) { g_want_portuguese.store(on, std::memory_order_relaxed); }
 void set_page(const std::vector<PageLine> &lines) {

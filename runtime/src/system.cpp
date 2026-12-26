@@ -223,6 +223,14 @@ void lan_pads(PadSample (&pads)[3], unsigned &apply) {
     mine.buttons = pads[0].buttons;
     std::copy(std::begin(pads[0].axes), std::end(pads[0].axes), std::begin(mine.axes));
     mine.l2 = pads[0].l2, mine.r2 = pads[0].r2;
+    for (int p = 1; p < 3; ++p) {  // one player on each machine: any of its controllers is his, whichever port it was given
+        if (!pads[p].connected) continue;
+        if (pads[p].buttons & ~mine.buttons & 0x0100u) mine.l2 = pads[p].l2;
+        if (pads[p].buttons & ~mine.buttons & 0x0200u) mine.r2 = pads[p].r2;
+        mine.buttons |= pads[p].buttons;
+        for (int a = 0; a < 4; ++a)
+            if (std::abs(pads[p].axes[a] - 0x80) > std::abs(mine.axes[a] - 0x80)) mine.axes[a] = pads[p].axes[a];
+    }
     was = lan::exchange(g_frames, mine, all);
     if (!was) return;
     for (int p = 0; p < 3; ++p) {
@@ -280,12 +288,16 @@ void latch_pads() {
     quick::pads_hook(pads, apply);
     // The game's own menu can have an entry of ours, which takes some presses for itself (game_menu.cpp). It works on the state the game
     // would get, after the recording or the replay, so a replay goes the same way.
-    static PadSample raw = pads[0], given = pads[0];  // (port 1 is plugged in from the start, before the host has said anything)
-    if (apply & 1u) raw = pads[0];
-    pads[0] = raw;
-    game_menu::filter_pad(pads[0].buttons, pads[0].axes[3], quick::replaying());
-    if (!(pads[0] == given)) apply |= 1u;
-    if (apply & 1u) given = pads[0];
+    static PadSample raw[2] = {pads[0], pads[1]}, given[2] = {pads[0], pads[1]};  // (port 1 is plugged in from the start, before the host has said anything)
+    for (int p = 0; p < 2; ++p) {
+        if (apply & (1u << p)) raw[p] = pads[p];
+        pads[p] = raw[p];
+    }
+    game_menu::filter_pads({&pads[0].buttons, &pads[1].buttons}, {&pads[0].axes[3], &pads[1].axes[3]}, quick::replaying());
+    for (int p = 0; p < 2; ++p) {
+        if (!(pads[p] == given[p])) apply |= 1u << p;
+        if (apply & (1u << p)) given[p] = pads[p];
+    }
     for (int p = 0; p < 2; ++p) {
         if (!(apply & (1u << p))) continue;
         iop::sio2::set_buttons(p, pads[p].buttons);
@@ -1280,7 +1292,7 @@ std::uint16_t pad_rumble(int pad) {
         const std::uint16_t scene = (a >> 8) >= 16 && (b >> 8) >= 16 ? std::min(a, b) : 0;
         return std::max(own, scene);
     }
-    if (lan::playing()) pad = pad == 0 ? lan::player() : -1;  // each machine has one player
+    if (lan::playing()) pad = lan::player();  // each machine has one player, with any of its controllers
     return iop::sio2::rumble(pad);
 }
 void set_audio_sink(std::function<void(const std::int16_t *, std::size_t)> sink) { iop::spu2::set_sink(std::move(sink)); }
