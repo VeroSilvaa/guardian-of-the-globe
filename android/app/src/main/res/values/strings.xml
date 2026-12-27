@@ -14,4 +14,7 @@
     <string name="nao_instalou">The update was not installed.</string>
     <string name="lan">LAN game</string>
     <string name="lan_espera">The other player waits for you</string>
+    <string name="versao_publicada">Version %1$s is out on GitHub.\nInstalled: %2$s\n\nBuild the new APK with your ISO and put it in the %3$s folder: the app will offer the update.</string>
+    <string name="ver_pagina">See page</string>
+    <string name="jogar">Play</string>
 </resources>
