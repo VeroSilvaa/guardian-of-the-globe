@@ -39,7 +39,9 @@ if ($falta -or -not (Test-Path -LiteralPath $bash)) {
 }
 
 # 2. traducao e compilacao
+$projeto = $Root
 . (Join-Path $ToolsDir 'env.ps1') -Quiet -Keep 'PS2_JOBS'
+$Root = $projeto   # o env.ps1 define $root (o PowerShell nao diferencia maiusculas) e trocava a pasta do projeto
 Set-Location -LiteralPath $Root
 # com as gravacoes de games\ben10 (pacote privado) nao precisa explorar o jogo de novo
 $opcoes = @('--native-only')

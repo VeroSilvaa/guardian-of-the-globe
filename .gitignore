@@ -101,6 +101,7 @@ settings.json
 /third_party/wgpu-native-android/
 /downloads/
 
-# fork Windows: registros do Compilar.cmd
+# fork Windows: o QR do Pix vai no README; o registro do Compilar.cmd nao
+!/docs/pix-qrcode.png
 /compilar.log
 /versao.txt

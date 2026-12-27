@@ -6,13 +6,15 @@ Native PC recompilation tooling for **Ben 10: Protector of Earth** (PS2). You br
 
 > Unofficial fan project. Not affiliated with, endorsed by or connected to the owners of Ben 10 or the game. **No game files, disc images or game code are included or ever uploaded.** You need your own legally obtained copy of the game.
 
-## Versão para Windows deste fork (1.0.0)
+## Versão para Windows deste fork (1.1.0)
 
 - Abre direto no jogo, em português ou inglês, sem launcher.
-- **LAN para 2 jogadores:** um em cada PC, pelo item **LAN** do menu do jogo, sem digitar IP. [Como jogar em LAN](docs/LAN-2-jogadores.md).
+- **LAN para 2 jogadores:** dois PCs, ou um PC e um celular Android com a versão 1.1.0 ou mais nova, pelo item **LAN** do menu do jogo, sem digitar IP. [Como jogar em LAN](docs/LAN-2-jogadores.md).
 - **3 jogadores no mesmo PC:** ainda com erros conhecidos, em correção.
 - **Atualizações:** ao abrir, o jogo avisa quando há versão nova.
 - Como compilar com a sua ISO: [docs/FORK-WINDOWS.md](docs/FORK-WINDOWS.md).
+
+Gostou? [Apoie o projeto com um Pix](#apoie-o-projeto).
 
 ## Status (v0.1.0)
 
@@ -55,3 +57,17 @@ In the game: F1 quick menu, F5 quick save, F8 quick load, F11 full screen.
 - **Texture overrides (developer feature):** the runner can load replacement textures from a folder (PS2_TEX_OVERRIDES) and can record the game's textures (PS2_TEX_DUMP). Both are off by default, and no textures are included in this project.
 
 Bring your own game: this project contains no game files. It is unofficial and not affiliated with the owners of Ben 10.
+
+## Apoie o projeto
+
+Se este projeto te ajudou, considere fazer uma doação via **Pix** (qualquer valor):
+
+<img src="docs/pix-qrcode.png" alt="QR Code Pix para doação" width="220">
+
+**Pix copia e cola:**
+
+```
+00020126580014BR.GOV.BCB.PIX01362c7f2bbb-2b6b-4b41-8b5c-b47a222531d65204000053039865802BR5915VERIDIANO SILVA6008REDENCAO62070503***6304DD08
+```
+
+Chave aleatória: `2c7f2bbb-2b6b-4b41-8b5c-b47a222531d6` (Veridiano Silva)

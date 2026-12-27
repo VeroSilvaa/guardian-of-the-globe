@@ -32,14 +32,21 @@ Para trazer de volta: mande o link do fork e o nome do branch.
 
 ## Estado
 - Provado no Linux: abre sem argumentos, acha a ISO em `game`, cria `Saves` e avisa quando falta a ISO.
-- **Ainda não compilado nem testado no Windows**: `Compilar.cmd`, `scripts/windows/compilar.ps1` e a janela de aviso.
+- **Compilado no Windows 11 (24/12/2026)** com o `toolpack.zip` do release `tools-1` e o pacote privado: as 6 etapas passam (DXC fica de fora porque os downloads estão desligados; o Direct3D 12 usa FXC) e sai `dist\Ben 10\Ben 10.exe` com `SDL2.dll`. Aberto sem argumentos: acha a ISO, cria `Saves`, liga os 3 jogadores e chega ao menu do jogo (~560 MB). Na primeira abertura um programa gráfico levou ~16 s para ficar pronto e o som falhou uma vez.
+- O programa procura `game` até três pastas acima dele; achada em outro lugar, `Saves` fica ao lado dessa `game`.
+- Corrigido: o `env.ps1` do toolpack define `$root` e, como o PowerShell não diferencia maiúsculas, trocava o `$Root` do `compilar.ps1` (o bash não achava `scripts/port.sh`).
+- Jogador 3 no Windows (24/12/2026): com `--press3` a partir de `coop.state`, `luta.state` e `usuario.state` ele entra, com anel verde e painel embaixo à esquerda, sem erro. Com `tres.state` o jogo quebra (leituras em 0xFE7E255C, pc 0x193C00): esse ponto foi feito pelo `estado3.py` antigo e já traz os scripts alterados; não use para testar o `coop3.cpp`.
+- Controles neste PC: DualShock 4 (porta 1), Xbox 360 USB (2) e Xbox One S Bluetooth (3), na ordem em que o SDL 2.32.10 os acha. Um controle Xbox em repouso não aparece; ao acordar, entra na primeira porta livre.
+- Ícone: `app/windows/icone.svg` (o mesmo desenho do app Android) vira `ben10.ico` e entra no `.exe` por `app/windows/icone.rc` (CMake, só com compilador de recursos). Atalho na área de trabalho: "Ben 10 - 3 Jogadores".
+- README: seção "Apoie o projeto" com o Pix (`docs/pix-qrcode.png`, o mesmo dos outros projetos do usuário).
+- Falta testar no Windows: uma partida real com os três controles, a janela de aviso sem ISO e o `Compilar.cmd` aberto com dois cliques.
 - Falta do coop de 3: veja `docs/COOP-3-jogadores.md`.
 
 ## Atualizacao
 Ao abrir, o `Ben 10.exe` pergunta ao GitHub (ate 3 s) qual e o commit mais novo do fork, lido do `atualizar.ini` ao lado dele (`repositorio`, `branch`, `versao`, `projeto`, `pular`), que o `compilar.ps1` escreve. Versao nova: janela com **Atualizar** e **Pular** (`host/update_win.cpp`). Pular grava `pular = <commit>` e nao pergunta mais por ele. Atualizar roda `scripts/windows/atualizar.ps1`: com git, `git pull --ff-only` (para se houver mudancas locais); sem git, baixa o zip do branch e copia por cima, sem tocar em `game`, `games`, `generated`, `Saves`, `dist`, `build`, `tools`, `third_party`. Depois compila e abre o jogo. O programa compilado tem codigo do jogo, por isso nada compilado e baixado. `PS2_UPDATE=0` desliga a pergunta.
 
 ## LAN
-`Ben 10 - LAN.cmd`, que o `compilar.ps1` cria na pasta pronta: 2 jogadores, um em cada PC. Veja `docs/LAN-2-jogadores.md`.
+`Ben 10 - LAN.cmd`, que o `compilar.ps1` cria na pasta pronta: 2 jogadores, em dois PCs ou em um PC e um celular Android (1.1.0 ou mais novo). Veja `docs/LAN-2-jogadores.md`.
 
 ## Regras
 - `generated/`, `games/`, `game/`, `dist/`, `Saves/`, a ISO e o `.exe` compilado contêm o jogo: nunca vão para o git nem são publicados.

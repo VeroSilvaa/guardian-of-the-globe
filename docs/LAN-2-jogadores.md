@@ -1,10 +1,10 @@
 # LAN para 2 jogadores
 
-Estado (26/12/2026): **funciona no Windows**, em dois PCs, e **no Android**, entre dois emuladores e entre celular (ARM) e emulador ou PC Linux (x86).
+Estado (26/12/2026): **funciona no Windows**, em dois PCs, e **no Android**, entre dois emuladores e entre celular (ARM) e emulador ou PC Linux (x86). Desde 27/12/2026 funciona também **entre Windows e Android**, nos dois sentidos.
 
 ## Como jogar
 
-1. Os dois PCs precisam da mesma versão do programa e da mesma ISO. Abra `Ben 10 - LAN.cmd` nos dois e, se o Windows perguntar sobre o firewall, permita.
+1. Os dois lados (PC ou celular) precisam da mesma versão do código e da mesma ISO, na mesma rede. No Android, abra o app. No Windows, abra `Ben 10 - LAN.cmd` e, se o Windows perguntar sobre o firewall, permita.
 2. No menu do jogo, **LAN**: um cria a sala, o outro a escolhe na lista e entra.
 3. O host clica em **Jogar** e escolhe Novo Jogo ou Continuar. Na primeira fase, o cliente aperta Start; nas seguintes, já começa jogando.
 4. O progresso é gravado só no cartão do host. F5 e F8 funcionam no host.
@@ -55,7 +55,7 @@ Vídeos (`.bik` do `GAME.WAD`): o cliente assiste também; o "Aguarde" fica só 
 
 - Segundo cliente (`kMaxClients` em `lan.cpp`), depois de concluir o modo de 3 jogadores.
 - Android: dois celulares.
-- Windows com Android (plano abaixo).
+- Windows com Android: uma fase inteira jogada por duas pessoas, minimizar e Quick Load.
 
 ## Android (1.1.0)
 
@@ -79,16 +79,16 @@ Desempenho no A15, luta em 2x: 60 fps com e sem LAN; o LAN não pesa na CPU (emu
 
 Testes no PC: `python3 scripts/lan/teste.py` (rede) e `scripts/lan/sincronia.py` (fases, chefes, eventos, troca de fase). O caso `chefe`, o único com o coop de 3 ligado, dá sempre 1 alarme nos primeiros 35 quadros, corrigido pelo reenvio; não vale para o LAN, que usa o coop de 2.
 
-## Plano: Windows com Android
+## Windows com Android (27/12/2026)
 
-Já provado: PC Linux (host) com emulador Android (cliente), 2400 quadros de luta sem diferença. As unidades traduzidas do Windows e as daqui são idênticas (só muda quais programas VU vêm compilados).
+O Windows 1.1.0 sai do mesmo código do Android 1.1.0 e joga com ele e com a 1.1.1, que só muda o aplicativo. As unidades traduzidas são idênticas nos dois (só muda quais programas VU vêm compilados), e o número da versão também.
 
-1. ~~Validar o ARM~~: feito, `gotg.sh igualdade 6000` diz IGUAL no Galaxy A15.
-2. Recompilar o Windows a partir deste mesmo código. As versões 1.0.0 do Windows usam o número antigo (do próprio arquivo) e são recusadas com "As versões do jogo são diferentes".
-3. No Windows, abrir pelo `Ben 10 - LAN.cmd` (`PS2_COOP3=0`); com o coop de 3 ligado a sala recusa por opções diferentes. A mensagem deveria dizer isso.
-4. Testar os dois sentidos na mesma rede: Windows host e Android cliente, depois o contrário. Firewall do Windows: porta 9160, TCP e UDP. Se o Windows não achar o celular pela busca, levar a ele a pergunta endereço por endereço (hoje só fora do Windows).
-5. Repetir minimizar, Quick Load, troca de fase e uma fase inteira.
-6. Daí em diante as duas plataformas saem do mesmo commit, com o mesmo número de versão.
+- As versões 1.0.0 do Windows usam o número antigo (do próprio arquivo) e são recusadas com "As versões do jogo são diferentes".
+- **Qualquer mudança em `runtime/` ou no código traduzido muda o número:** é preciso recompilar os dois lados. Mudanças em `host/`, `android/` e nos scripts não mudam.
+- No Windows, `PS2_COOP3=0` (o `Ben 10 - LAN.cmd` já faz isso); com o coop de 3 ligado a sala recusa por opções diferentes. A mensagem deveria dizer isso.
+- Ao comparar estados completos dos dois lados, a memória de vídeo difere (placa e resolução), e o rascunho do último pacote terminado (`g_scan` em `gif.cpp`) também: ele só é preenchido quando a VU1 roda numa thread própria, e não influi no jogo.
+
+Provado entre um PC com Windows (cabo) e um Galaxy A15 (Wi-Fi), sem nenhuma diferença nos objetos da fase e com 3 quadros de atraso: busca da sala sem IP nos dois sentidos, luta nos dois sentidos, troca de fase e chefe.
 
 ## Plano original
 
