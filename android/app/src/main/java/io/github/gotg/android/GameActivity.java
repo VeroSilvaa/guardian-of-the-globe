@@ -222,7 +222,7 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
         ui.removeCallbacks(textTask);
         if (measureThread != null) measureThread.quitSafely();
         measureThread = null;
-        if (iso != null) Reports.copy(this);
+        if (iso != null) Reports.copy(this, "saiu da tela");
         super.onPause();
     }
 
@@ -236,6 +236,8 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
 
     // memoria de video, temperatura: so o Java consegue perguntar. Fora da tela, porque a leitura da memoria demora
     private final Runnable deviceTask = new Runnable() {
+        private int measured;
+
         @Override
         public void run() {
             Debug.MemoryInfo info = new Debug.MemoryInfo();
@@ -252,6 +254,7 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
             Intent status = getApplicationContext().registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
             if (status != null) battery = status.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1);
             nativeDevice(graphics, thermal, battery);
+            if (iso != null && ++measured % 4 == 0) Reports.now(getApplicationContext(), "jogando", false);  // a cada 20 s: chega ao FTP com a partida aberta
             Handler h = measure;
             if (h != null) h.postDelayed(this, 5000);
         }

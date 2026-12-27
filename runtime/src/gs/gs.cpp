@@ -1879,6 +1879,13 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
 }
 
 std::uint64_t primitives_drawn() { return g_primitives; }
+std::array<std::uint64_t, kGpuCounts> gpu_counts() {
+#ifdef PS2_GPU
+    return gpu::counts();
+#else
+    return {};
+#endif
+}
 
 void dump_region(const char *spec) {
 #ifdef PS2_GPU

@@ -19,6 +19,7 @@ void set_portuguese(bool) {}
 
 #else
 
+#include <array>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -241,9 +242,10 @@ const char *in_english(const char *held) {  // the log and the CSV file keep the
 // The list of the places where something held the game back: one line each in gargalos.txt, written as soon as it begins and brought up to date every second (Android ends the
 // program without a word). The seconds themselves are in the perf_*.csv the line names, and the recording with the frame number is the way back to the place (--replay).
 struct SlowPlace {
-    static constexpr std::size_t kWidth = 400;
+    static constexpr std::size_t kWidth = 720;
     static constexpr int kApart = 3;  // seconds without trouble that end one
     static constexpr int kSettle = 4;  // seconds after a quick load (a new recording) that say nothing about the place
+    static constexpr int kLongest = 20;  // seconds: a longer one is cut into several, each with its state and its numbers
     static constexpr int kKeep = 3;    // seconds of trouble that make the recording worth keeping
     std::string list, csv;
     bool open = false;
@@ -255,9 +257,14 @@ struct SlowPlace {
     std::uint64_t first = 0, last = 0;
     double least_fps = 0, sum_fps = 0, sum_pictures = 0, sum_gpu = 0, most_emulation = 0;
     int hottest = -1;
+    double longest = 0;  // the longest frame
+    ps2::game_menu::Place worst;  // where the players were in the slowest second, and its frame
+    std::uint64_t worst_frame = 0;
+    std::array<double, ps2::kGpuCounts> sum_work{};  // per picture, see gpu_counts()
     std::map<std::string, int> reasons;
 
-    void second(const char *held, const ps2::game_menu::Place &place, const std::string &rec, double fps, double pictures, double gpu, double emulation, int thermal) {
+    void second(const char *held, const ps2::game_menu::Place &place, const std::string &rec, double fps, double pictures, double gpu, double emulation, int thermal, double worst_ms,
+                const std::array<double, ps2::kGpuCounts> &work) {
         const bool trouble = std::strcmp(held, "nenhum") != 0 && std::strcmp(held, "parado") != 0;
         if (open && (level != place.level || recording != rec)) open = false;
         if (running != rec) running = rec, settled = 0;
@@ -266,6 +273,7 @@ struct SlowPlace {
             if (open && ++quiet >= kApart) open = false;
             return;
         }
+        if (open && seconds >= kLongest) open = false;
         if (!open) {
             const std::string now = running;
             const int since = settled;
@@ -280,7 +288,7 @@ struct SlowPlace {
             char file[64];
             std::strftime(file, sizeof file, "gargalo_%Y-%m-%d_%H-%M-%S", &local);
             state = std::string(file) + "_f" + std::to_string(ps2::frames_run());
-            ps2::quick_slow_save(state);  // a state for every place: none replaces the one before (the newest few are kept)
+            if (fps >= 57.0 || !ps2::quick_slow_save(state)) state.clear();  // a state for every place: none replaces the one before (the newest few are kept)
             first = ps2::frames_run() - std::min<std::uint64_t>(ps2::frames_run(), static_cast<std::uint64_t>(fps));
             least_fps = fps;
             std::error_code error;
@@ -289,6 +297,9 @@ struct SlowPlace {
             if (at == 0) at = write(0, "Lugares em que o jogo foi segurado por alguma coisa. Tudo o que o jogo fez neles esta na planilha e na gravacao de cada linha.");
         }
         quiet = 0;
+        if (fps < least_fps || seconds == 0) worst = place, worst_frame = ps2::frames_run();
+        longest = std::max(longest, worst_ms);
+        for (std::size_t i = 0; i < work.size(); ++i) sum_work[i] += work[i];
         if (++seconds == kKeep) ps2::keep_recording();
         ++reasons[held];
         players = std::max(players, place.players);
@@ -298,10 +309,13 @@ struct SlowPlace {
         std::string why;
         for (const auto &[name, count] : reasons) why += (why.empty() ? "" : "+") + name + (reasons.size() > 1 ? "(" + std::to_string(count) + "s)" : "");
         char line[kWidth];
-        std::snprintf(line, sizeof line, "%s | %s | %s | %d s | gargalo %s | fps %.0f (min %.0f) | imagens %.0f/s | GPU %.0f%% | emulacao ate %.0f%% | %ux | calor %d | quadros %llu a %llu | %s | %s | ponto states/gargalos/%s.state",
+        std::snprintf(line, sizeof line, "%s | %s | %s | %d s | gargalo %s | fps %.0f (min %.0f) | imagens %.0f/s | GPU %.0f%% | emulacao ate %.0f%% | %ux | calor %d | quadros %llu a %llu | %s | %s | %s%s%s | pior quadro %.0f ms, segundo pior no quadro %llu: J1 (%.1f %.1f %.1f) forma %X, J2 (%.1f %.1f %.1f) forma %X | por imagem: %.0f desenhos, %.0f passes, lento %.0f lotes %.0f formas, gravou %.1f (%.0f mil pontos, %.1f por textura) e %.1f profundidades, leu %.1f (%.0f mil), copiou %.0f mil, %.1f texturas novas, %.1f esperas por programa",
                       when.c_str(), level.empty() ? "menu ou mapa" : level.c_str(), players == 0 ? "sem jogador" : (std::to_string(players) + (players == 1 ? " jogador" : " jogadores")).c_str(), seconds,
                       why.c_str(), sum_fps / seconds, least_fps, sum_pictures / seconds, sum_gpu / seconds, most_emulation, ps2::video_scale(), hottest, static_cast<unsigned long long>(first),
-                      static_cast<unsigned long long>(last), csv.c_str(), recording.empty() ? "sem gravacao" : recording.c_str(), state.c_str());
+                      static_cast<unsigned long long>(last), csv.c_str(), recording.empty() ? "sem gravacao" : recording.c_str(), state.empty() ? "sem ponto" : "ponto states/gargalos/", state.c_str(), state.empty() ? "" : ".state", longest,
+                      static_cast<unsigned long long>(worst_frame), worst.at[0][0], worst.at[0][1], worst.at[0][2], worst.form[0], worst.at[1][0], worst.at[1][1], worst.at[1][2], worst.form[1], sum_work[0] / seconds,
+                      sum_work[1] / seconds, sum_work[2] / seconds, sum_work[3] / seconds, sum_work[4] / seconds, sum_work[5] / seconds / 1000, sum_work[7] / seconds, sum_work[6] / seconds, sum_work[8] / seconds,
+                      sum_work[9] / seconds / 1000, sum_work[10] / seconds / 1000, sum_work[11] / seconds, sum_work[12] / seconds);
         write(at, line);
     }
     long write(long where, const std::string &text) const {  // a line of a fixed width, so it can be written again
@@ -335,6 +349,7 @@ void run() {
     Memory memory;
     double stretched_before = 0, silent_before = 0;
     std::uint64_t pictures_before = ps2::pictures_drawn();
+    auto counts_before = ps2::gpu_counts();
     for (unsigned second = 0;; ++second) {
         std::vector<Frame> frames;
         double sound = 0, sound_least = 0, stretched = 0, silent = 0;
@@ -373,6 +388,10 @@ void run() {
         shapes_before = shapes_now;
         const std::uint64_t pictures_now = ps2::pictures_drawn();
         const double pictures = static_cast<double>(pictures_now - pictures_before) / ms * 1000.0;
+        const auto counts_now = ps2::gpu_counts();
+        std::array<double, ps2::kGpuCounts> work{};  // per picture
+        for (std::size_t i = 0; i < work.size(); ++i) work[i] = static_cast<double>(counts_now[i] - counts_before[i]) / std::max<double>(1.0, static_cast<double>(pictures_now - pictures_before));
+        counts_before = counts_now;
         pictures_before = pictures_now;
         interpreted_before = interpreted_now;
 
@@ -393,14 +412,17 @@ void run() {
         const double graphics_mb = graphics < 0 ? -1.0 : graphics / 1024.0, degrees = battery < 0 ? -1.0 : battery / 10.0;
         if (g_file) {
             std::fprintf(g_file,
-                         "%.1f,%llu,%.1f,%.1f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%.2f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%d,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%llu,%llu,%llu,%.0f,%d,%.1f,%s,%.0f,%.0f,%.0f,%.1f,%s,%d,%.1f\n",
+                         "%.1f,%llu,%.1f,%.1f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%.2f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%d,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%llu,%llu,%llu,%.0f,%d,%.1f,%s,%.0f,%.0f,%.0f,%.1f,%s,%d,%.1f",
                          std::chrono::duration<double>(now - begin).count(), static_cast<unsigned long long>(ps2::frames_run()), fps, speed, percentile(times, 0.50),
                          percentile(times, 0.95), percentile(times, 0.99), times.empty() ? 0.0f : times.back(), (total - window_wait - pace_wait) / count, window_wait / count,
                          pace_wait / count, gpu, gpu_known ? gpu * ms / 100.0 / count : -1.0, all, load[kEmulation], load[kVector], load[kVideo], load[kSubmit], load[kTiles], load[kOther] + load[kSound],
                          sample.emulation_core, mhz, memory.resident, memory.pss, graphics_mb, memory.swapped, memory.free, static_cast<unsigned long long>(faults),
                          static_cast<unsigned long long>(interpreted), static_cast<unsigned long long>(shapes), sound, thermal, degrees, held, sound_least, stretched, silent, pictures, place.level, place.players, load[kSound]);
+            std::fprintf(g_file, ",%.1f,%.1f,%.1f,%X,%.1f,%.1f,%.1f,%X", place.at[0][0], place.at[0][1], place.at[0][2], place.form[0], place.at[1][0], place.at[1][1], place.at[1][2], place.form[1]);
+            for (const double w : work) std::fprintf(g_file, ",%.1f", w);
+            std::fprintf(g_file, "\n");
             std::fflush(g_file);
-            if (second > 0) g_slow.second(held, place, recording, fps, pictures, gpu, load[kEmulation], thermal);  // (the first second is the start of the program)
+            if (second > 0) g_slow.second(held, place, recording, fps, pictures, gpu, load[kEmulation], thermal, times.empty() ? 0.0 : times.back(), work);  // (the first second is the start of the program)
         }
         char gpu_text[24] = "?";
         if (gpu_known) std::snprintf(gpu_text, sizeof gpu_text, "%.0f%%", gpu);
@@ -439,7 +461,9 @@ void start(const std::string &folder) {
     if (g_file)
         std::fprintf(g_file, "tempo_s,quadro,fps,velocidade_pct,quadro_p50_ms,quadro_p95_ms,quadro_p99_ms,quadro_max_ms,emu_trabalho_ms,espera_video_ms,folga_ms,gpu_pct,gpu_ms_quadro,"
                              "cpu_total_pct,cpu_emulacao_pct,cpu_vu_pct,cpu_video_pct,cpu_envio_pct,cpu_tiles_pct,cpu_outros_pct,nucleo_emulacao,nucleo_mhz,"
-                             "ram_mb,ram_pss_mb,ram_graficos_mb,ram_swap_mb,ram_livre_mb,falhas_pagina,vu_interpretado,formas,som_fila_ms,termico,bateria_c,gargalo,som_fila_min_ms,som_esticado_ms,som_falha_ms,imagens_s,fase,jogadores,cpu_som_pct\n");
+                             "ram_mb,ram_pss_mb,ram_graficos_mb,ram_swap_mb,ram_livre_mb,falhas_pagina,vu_interpretado,formas,som_fila_ms,termico,bateria_c,gargalo,som_fila_min_ms,som_esticado_ms,som_falha_ms,imagens_s,fase,jogadores,cpu_som_pct,"
+                             "j1_x,j1_y,j1_z,j1_forma,j2_x,j2_y,j2_z,j2_forma,desenhos_img,passes_img,lento_lotes_img,lento_formas_img,gravou_img,gravou_px_img,gravou_z_img,gravou_textura_img,leu_img,leu_px_img,copiou_px_img,"
+                             "texturas_novas_img,esperas_img\n");
     std::fprintf(stderr, "[perf] CPU, GPU e RAM a cada segundo%s%s\n", g_file ? " em " : " (sem arquivo: nao foi possivel criar)", g_file ? (folder + name).c_str() : "");
     g_on.store(true);
     g_thread = std::thread(run);

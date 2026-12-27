@@ -939,6 +939,132 @@ PS2_VU_INLINE void flags(Vu0Regs &r, v4u v, unsigned dest) {
 }
 #endif
 
+// The arithmetic of a VU0 program, four lanes at once: the bits of fp::add, fp::sub, fp::mul, fp::from_fixed and fp::to_fixed in every lane
+// (fpu.hpp: the EE's numbers, cut and not rounded, with exponent 255 as an ordinary number), in integer operations only, so x86 and ARM agree.
+// tests/test_vu_exact.cpp compares them with the scalar ones.
+PS2_VU_INLINE v4u xclz(v4u x) {  // of numbers that are not zero
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    return (v4u)vclzq_u32((uint32x4_t)x);
+#else
+    return v4u{static_cast<std::uint32_t>(std::countl_zero(x[0])), static_cast<std::uint32_t>(std::countl_zero(x[1])),
+               static_cast<std::uint32_t>(std::countl_zero(x[2])), static_cast<std::uint32_t>(std::countl_zero(x[3]))};
+#endif
+}
+PS2_VU_INLINE v4u xpack(v4u sign, v4i e, v4u m) {
+    const v4u number = ((v4u)e << 23) | (m & 0x7FFFFFu);
+    return sign | (((number | (v4u)(e > 255)) & 0x7FFFFFFFu) & (v4u)(e > 0));
+}
+PS2_VU_INLINE v4u xmul(v4u a, v4u b) {
+    const v4u ea = (a >> 23) & 0xFFu, eb = (b >> 23) & 0xFFu;
+    const v4u ma = (a & 0x7FFFFFu) | 0x800000u, mb = (b & 0x7FFFFFu) | 0x800000u;
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    const uint64x2_t low = vmull_u32(vget_low_u32((uint32x4_t)ma), vget_low_u32((uint32x4_t)mb)), high = vmull_high_u32((uint32x4_t)ma, (uint32x4_t)mb);
+    const v4u m = (v4u)vshrn_high_n_u64(vshrn_n_u64(low, 23), high, 23);
+#else
+    typedef std::uint64_t v4u64 __attribute__((vector_size(32)));
+    const v4u m = __builtin_convertvector((__builtin_convertvector(ma, v4u64) * __builtin_convertvector(mb, v4u64)) >> 23, v4u);
+#endif
+    const v4u top = m >> 24;
+    const v4i e = (v4i)(ea + eb + top) - 127;
+    const v4u some = (v4u)(ea != 0) & (v4u)(eb != 0);
+    const v4u sign = (a ^ b) & 0x80000000u;
+    return sign | (xpack(vsplat(0), e, m >> top) & some);
+}
+PS2_VU_INLINE v4u xadd(v4u a, v4u b) {
+    const v4u kSignBit = vsplat(0x80000000u);
+    a &= (v4u)((a & 0x7F800000u) != 0) | kSignBit;
+    b &= (v4u)((b & 0x7F800000u) != 0) | kSignBit;
+    const v4u swap = (v4u)((v4i)(b & 0x7FFFFFFFu) > (v4i)(a & 0x7FFFFFFFu));
+    const v4u big = vsel(a, b, swap), small = vsel(b, a, swap);
+    const v4u eb = (big >> 23) & 0xFFu, es = (small >> 23) & 0xFFu, diff = eb - es;
+    const v4u mb = ((big & 0x7FFFFFu) | 0x800000u) << 1;
+    const v4u ms = ((((small & 0x7FFFFFu) | 0x800000u) << 1) & (v4u)(es != 0) & (v4u)(diff < 26u)) >> (diff & 31u);
+    const v4u minus = (v4u)((v4i)(a ^ b) < 0);
+    v4u m = mb + ((ms ^ minus) - minus);
+    const v4u some = (v4u)(m != 0);
+    const v4u carry = m >> 25;
+    m >>= carry;
+    const v4u shift = (xclz(m | ~some) - 7u) & some;
+    m <<= shift;
+    const v4u sum = xpack(big & kSignBit, (v4i)(eb + carry - shift), m >> 1) & some;
+    const v4u zeros = (v4u)(eb == 0);  // both are zeros: -0 only when both are
+    return vsel(sum, a & b, zeros);
+}
+PS2_VU_INLINE v4u xsub(v4u a, v4u b) { return xadd(a, b ^ 0x80000000u); }
+PS2_VU_INLINE v4u xitof(v4u x, unsigned fraction) {
+    const v4u some = (v4u)(x != 0), negative = (v4u)((v4i)x < 0);
+    const v4u magnitude = (x ^ negative) - negative;
+    const v4u lead = xclz(magnitude | ~some) & 31u;
+    const v4u m = (magnitude << lead) >> 8;
+    return ((negative & 0x80000000u) | ((158u - fraction - lead) << 23) | (m & 0x7FFFFFu)) & some;
+}
+PS2_VU_INLINE v4u xftoi(v4u x, unsigned fraction) {
+    const v4u exponent = (x >> 23) & 0xFFu, e = exponent + fraction;
+    const v4u m = (x & 0x7FFFFFu) | 0x800000u, negative = (v4u)((v4i)x < 0);
+    const v4u value = vsel(m >> ((150u - e) & 31u), m << ((e - 150u) & 31u), (v4u)(e >= 150u));
+    const v4u all = vsel((value ^ negative) - negative, negative ^ 0x7FFFFFFFu, (v4u)(e >= 158u));
+    return all & (v4u)(e > 126u) & (v4u)(exponent != 0);
+}
+
+#if defined(__ARM_NEON) && defined(__aarch64__)
+#define PS2_VU0_QUICK 1
+// xmul and xadd with the processor's own float operations, a third of the instructions: the same bits as long as every operand is a zero or has
+// a magnitude from 2^-38 to 2^60 (Vu0Quick::look), where nothing overflows, no denormal appears and the error of an operation is itself exact.
+// The processor rounds to nearest; the error says when that went up, and then the result is one step less: cut, as the PS2 does.
+PS2_VU_INLINE v4u qcut(float32x4_t result, float32x4_t error) {
+    const uint32x4_t r = vreinterpretq_u32_f32(result);
+    const uint32x4_t other = veorq_u32(vreinterpretq_u32_f32(error), vandq_u32(r, vdupq_n_u32(0x80000000u)));
+    return (v4u)vaddq_u32(r, vcgtq_u32(other, vdupq_n_u32(0x80000000u)));  // an error against the sign of the result, and not zero
+}
+PS2_VU_INLINE v4u qmul(v4u a, v4u b) {
+    const float32x4_t x = (float32x4_t)a, y = (float32x4_t)b, p = vmulq_f32(x, y);
+    return qcut(p, vfmsq_f32(vnegq_f32(p), vnegq_f32(x), y));  // x * y - p
+}
+// The PS2 cuts the smaller number to half a unit of the larger one before it adds (fp::add); only then is the sum cut.
+PS2_VU_INLINE v4u qadd(v4u a, v4u b) {
+    const uint32x4_t swap = vcagtq_f32((float32x4_t)b, (float32x4_t)a);
+    const uint32x4_t big = vbslq_u32(swap, (uint32x4_t)b, (uint32x4_t)a), small = vbslq_u32(swap, (uint32x4_t)a, (uint32x4_t)b);
+    const uint32x4_t field = vdupq_n_u32(0x7F800000u);
+    const uint32x4_t apart = vshrq_n_u32(vsubq_u32(vandq_u32(big, field), vandq_u32(small, field)), 23);
+    const uint32x4_t keep = vreinterpretq_u32_s32(vshlq_s32(vdupq_n_s32(-1), vreinterpretq_s32_u32(vsubq_u32(apart, vdupq_n_u32(1u)))));
+    const uint32x4_t cut = vandq_u32(vandq_u32(small, keep), vcltq_u32(apart, vdupq_n_u32(25u)));
+    const float32x4_t x = vreinterpretq_f32_u32(big), y = vreinterpretq_f32_u32(cut), sum = vaddq_f32(x, y);
+    return qcut(sum, vsubq_f32(y, vsubq_f32(sum, x)));
+}
+PS2_VU_INLINE v4u qsub(v4u a, v4u b) { return qadd(a, b ^ 0x80000000u); }
+
+// What a quick run of a VU0 program keeps besides its registers: the range of the operands, and the flags of all results, worked out once at the
+// end (such a program reads none). The MAC and the low status bits are those of the last result, the sticky ones the OR of all. Lanes that are
+// not used count as 1.0.
+struct Vu0Quick {
+    uint32x4_t most = vdupq_n_u32(0), least = vdupq_n_u32(0xFFFFFFFFu), zero = vdupq_n_u32(0), sign = vdupq_n_u32(0);
+    v4u last{};
+    template <unsigned Lanes>
+    static PS2_VU_INLINE v4u only(v4u v) {
+        constexpr v4u lanes{Lanes & 8u ? ~0u : 0u, Lanes & 4u ? ~0u : 0u, Lanes & 2u ? ~0u : 0u, Lanes & 1u ? ~0u : 0u};
+        if constexpr (Lanes == 15u) return v;
+        else return vsel(vsplat(0x3F800000u), v, lanes);
+    }
+    template <unsigned Lanes>
+    PS2_VU_INLINE void look(v4u v) {
+        const uint32x4_t size = vshlq_n_u32((uint32x4_t)only<Lanes>(v), 1);
+        most = vmaxq_u32(most, size);
+        least = vminq_u32(least, vsubq_u32(size, vdupq_n_u32(1u)));  // a zero does not count
+    }
+    template <unsigned Dest>
+    PS2_VU_INLINE void push(v4u v) {
+        last = only<Dest>(v);
+        zero = vorrq_u32(zero, vceqzq_f32((float32x4_t)last));
+        sign = vorrq_u32(sign, (uint32x4_t)last);
+    }
+    PS2_VU_INLINE bool good() const { return vmaxvq_u32(most) <= (0x5D800000u << 1) && vminvq_u32(least) >= (0x2C800000u << 1) - 1u; }
+    PS2_VU_INLINE void finish(Vu0Regs &r) const {
+        flags(r, last, 15u);
+        r.status |= (vmaxvq_u32(zero) ? 0x40u : 0u) | ((vmaxvq_u32(sign) >> 31) << 7);
+    }
+};
+#endif
+
 PS2_VU_INLINE std::uint32_t clip_value(const Vu0Regs &r, const Reg128 &s, std::uint32_t w) {
     const std::int32_t lim = fp::key(w & fp::kAbs);
     std::uint32_t f = 0;

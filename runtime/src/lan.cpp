@@ -149,9 +149,12 @@ struct Peer {
     double rtt = 0;  // the worst of late: for the log
     double trips[8] = {};   // the newest times there and back, in a ring
     unsigned timed = 0;     // how many were measured
-    Clock::time_point joined = Clock::now();
-    // The first ones are of a radio that still sleeps and a game that still loads: a start waits until those are out of the ring, or for two seconds.
-    bool measured() const { return timed >= 12 || Clock::now() - joined > std::chrono::seconds(2); }
+    // Measured anew at each start, one every 15 ms as in the game: the Wi-Fi of two phones took 230 ms for a moment as one joined, 4 ms afterwards, and the
+    // whole game kept 12 frames of delay. A start waits up to three seconds for such a moment to pass.
+    bool counting = false;
+    Clock::time_point counted{};
+    void count() { counting = true, timed = 0, counted = Clock::now(); }
+    bool measured() const { return counting && ((timed >= 24 && usual_trip() < 35) || Clock::now() - counted > std::chrono::seconds(3)); }
     double usual_trip() const {  // three in four are no longer than this: one hiccup of the Wi-Fi (a phone's radio waking up as it joins) must not set the delay of a whole game
         const std::size_t n = std::min<std::size_t>(timed, std::size(trips));
         if (!n) return rtt;
@@ -598,7 +601,7 @@ bool serve_peer(Peer &p, bool readable, bool writable, bool failed) {
         if (p.gone) return false;
     }
     const auto now = Clock::now();
-    if (now - p.pinged > milliseconds(p.timed < 12 ? 100 : 1000)) {  // the first ones quickly: the host may press Play at once
+    if (now - p.pinged > milliseconds(p.counting && !p.measured() ? 15 : p.timed < 12 ? 100 : 1000)) {
         p.pinged = now;
         queue(p, kPing, Out{}.pod(static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count())).b);
     }
@@ -1298,8 +1301,11 @@ double take_waited_ms() {
 Want wanted() {
     const std::lock_guard<std::mutex> hold(g.m);
     if (g.want == Want::share)
-        for (const auto &p : g.peers)
-            if (p->welcome && !p->plays && !p->measured()) return Want::none;
+        for (const auto &p : g.peers) {
+            if (!p->welcome || p->plays) continue;
+            if (!p->counting) p->count();
+            if (!p->measured()) return Want::none;
+        }
     return g.want;
 }
 
@@ -1321,7 +1327,7 @@ bool share(const Shared &s) {
     int there = 0;
     std::string trips;
     for (auto &p : g.peers)
-        if (p->welcome) rtt = std::max(rtt, p->usual_trip()), ++there, trips += trips_of(*p);
+        if (p->welcome) rtt = std::max(rtt, p->usual_trip()), ++there, trips += trips_of(*p), p->counting = false;
     g.foreign = true;
     if (!there) {  // left meanwhile
         g.want = Want::share;

@@ -56,7 +56,7 @@ public class StartActivity extends Activity {
         }
         File folder = Options.shared();
         if (!folder.isDirectory()) folder.mkdirs();
-        Reports.copy(this);
+        Reports.copy(this, "abriu");
         if (!skipped && Updater.newest(this) != null) {
             skipped = true;
             startActivity(new Intent(this, UpdateActivity.class));  // a volta passa por onResume

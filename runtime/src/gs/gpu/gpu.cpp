@@ -14,6 +14,7 @@
 #endif
 
 #include <algorithm>
+#include <bitset>
 #include <array>
 #include <atomic>
 #include <cctype>
@@ -261,11 +262,12 @@ const char *const kName[kKinds] = {"create encoder", "begin compute pass", "set 
                                    "waiting for the submit thread"};
 std::uint64_t g_post_ns = 0, g_post_jobs = 0;  // the submit thread's totals at the block's start (post::State)
 bool post_totals(std::uint64_t &ns, std::uint64_t &jobs);
-const unsigned g_every = [] {
+unsigned every() {
     const char *v = std::getenv("PS2_GPU_WGPU_TIME");
     return v ? std::max(1u, static_cast<unsigned>(std::strtoul(v, nullptr, 10) ? std::strtoul(v, nullptr, 10) : 300)) : 0u;
-}();
-const bool g_on = g_every != 0;
+}
+unsigned g_every = every();  // asked again when the device is made: on Android the variables are set after the library's globals are
+bool g_on = g_every != 0;
 std::uint64_t g_ns[kKinds] = {}, g_cpu[kKinds] = {}, g_calls[kKinds] = {}, g_bytes = 0, g_frames = 0, g_submits = 0;
 std::chrono::steady_clock::time_point g_since;
 double g_cpu_since = 0;
@@ -476,6 +478,7 @@ struct Job {
     WGPUTexture texture = nullptr;  // present this surface texture after the submit (with its view)
     WGPUTextureView view = nullptr;
     WGPUBuffer data = nullptr, params = nullptr;
+    bool present_only = false;  // the picture is submitted already: only hand it to the screen
     bool measure = false, writes = false;  // writes: the job writes the arena, shape and parameter records first
     bool blit = false;                     // and before them present()'s picture parameters
     std::uint32_t blit_words[8] = {};
@@ -1152,6 +1155,14 @@ inline std::uint64_t block_id(std::uint32_t b, bool &drawn) {
 }
 
 // Every page the bytes lo .. hi - 1 lie in gets a new number.
+// The pages that hold what a picture left out would have drawn over (leave_out): what is made from them alone would come out as it did for the picture before.
+std::bitset<512> g_outdated;
+void not_outdated(const Range &r) {
+    if (g_outdated.none() || r.hi <= r.lo) return;
+    const std::uint64_t first = r.lo >> 13, last = (r.hi - 1) >> 13;
+    for (std::uint64_t q = first; q <= last && q - first < 512; ++q) g_outdated.reset(q & 511u);
+}
+
 void stamp_pages(const Range &r, bool drawn) {
     if (r.hi <= r.lo) return;
     const std::uint64_t first = r.lo >> 13, last = (r.hi - 1) >> 13;
@@ -2318,15 +2329,30 @@ bool clears_all(const Batch &b, std::uint32_t prims) {
     return false;
 }
 
+// The pages of the batch's box on its picture, column by column (pages() gives whole rows).
+template <typename Fn> void box_pages(const Batch &b, Fn &&fn) {
+    std::uint32_t pw, ph;
+    page_size(b.fpsm, pw, ph);
+    const std::uint32_t per_row = std::max<std::uint32_t>(1, b.fbw * 64 / pw);
+    for (std::uint32_t y = static_cast<std::uint32_t>(std::max(b.miny, 0)) / ph; b.maxy >= 0 && y <= static_cast<std::uint32_t>(b.maxy) / ph; ++y)
+        for (std::uint32_t x = static_cast<std::uint32_t>(std::max(b.minx, 0)) / pw; b.maxx >= 0 && x <= static_cast<std::uint32_t>(b.maxx) / pw; ++x) fn((b.fbp / 32 + x + y * per_row) & 511u);
+}
+
 bool leave_out(const Batch &b, std::uint32_t prims) {
     Pictures &p = g_pics;
+    static const bool follow = ps2::os::env("PS2_PICTURES_FOLLOW") != "0";
     const int limit = ps2::picture_limit();
     if (clears_all(b, prims)) {
         const std::uint64_t apart = std::max<std::uint64_t>(p.vblank - p.begun, 1), since = p.vblank - p.drawn;
         const bool same = b.fbp == p.fbp;
         p.begun = p.vblank, p.fbp = b.fbp;
-        // Only while pictures come at a steady pace (a loading screen draws one now and then). late: the chip, or the processor, does not keep up; at least 15 pictures a second stay
-        const bool late = (apart >= 2 ? ps2::behind_two() : ps2::behind()) > 4.0f && since + apart <= 4;
+        // Only while pictures come at a steady pace (a loading screen draws one now and then). late: the chip, or the processor, does not keep up; at least 15 pictures a second stay (10: see below)
+        static const std::string test = ps2::os::env("PS2_PICTURES_TEST");  // 1, 2: as on a phone that is always behind, or far behind
+        const bool always_late = !test.empty();
+        // Far behind, for two frames on end, 15 pictures a second are more than the chip can draw: the game would slow down, its sound with it, and show no more pictures for that. Then 10 do.
+        const std::uint64_t longest = test == "2" || (test.empty() && ps2::behind_two() > 25.0f) ? 6 : 4;
+        const bool late = (always_late || (apart >= 2 ? ps2::behind_two() : ps2::behind()) > 4.0f) && since + apart <= longest;
+        g_outdated.reset();
         p.leaving = same && apart <= 2 && limit != 60 && ((limit == 30 && p.due < 1.0) || late);
         if (p.leaving) {
             ++p.left_out;
@@ -2341,10 +2367,23 @@ bool leave_out(const Batch &b, std::uint32_t prims) {
         return false;
     }
     if (p.vblank - p.begun > 30 || limit == 60) return p.leaving = false;  // no new picture came in half a second: whatever is drawn now is drawn
-    if (b.fbp == p.fbp) return true;
+    // An effect made in steps (a copy of the picture, worked on in buffers beside it and drawn back: the heat haze) goes with the picture: what reads a buffer that was to be drawn
+    // over by something left out is left out too. A buffer something else writes counts as up to date again, and what goes to the screen or to a small picture is always drawn.
+    const auto left = [&] {
+        if (follow) box_pages(b, [](std::uint32_t page) { g_outdated.set(page); });
+        return true;
+    };
+    if (b.fbp == p.fbp) return left();
+    if (b.fbw * 64 >= 512) {
+        for (std::size_t i = 0; i < b.setups.size(); i += kSetupWords)
+            if ((b.setups.data()[i] & 2u) && b.setups.data()[i + 12] == p.fbp) return b.fbp == g_last_src.fbp ? true : left();
+        if (g_outdated.any() && b.fbp != g_last_src.fbp)
+            for (const Range &t : g_batch_reads)
+                for (std::uint64_t q = t.lo >> 13; t.hi > t.lo && q <= (t.hi - 1) >> 13; ++q)
+                    if (g_outdated.test(q & 511u)) return left();
+    }
+    if (g_outdated.any()) box_pages(b, [](std::uint32_t page) { g_outdated.reset(page); });
     if (b.fbw * 64 < 512) return false;
-    for (std::size_t i = 0; i < b.setups.size(); i += kSetupWords)
-        if ((b.setups.data()[i] & 2u) && b.setups.data()[i + 12] == p.fbp) return true;
     p.shown_drawn = p.shown_drawn || b.fbp == g_last_src.fbp;
     return false;
 }
@@ -2613,6 +2652,7 @@ void queue_pre(const PreOp &op) {
     if (batch_conflict(op.range, op.clut)) emit_all();
     g_why = kWhyFlush;
     g_pre.push_back(op);
+    if (!op.clut) not_outdated(op.range);
 }
 
 void submit(WGPUTextureView present_view);
@@ -2738,6 +2778,16 @@ namespace post {
 // The calls submit() makes after recording, in the same order (upload_data, the parameter records, finish, submit, the timestamps' map,
 // the poll; then present()'s present and releases).
 void run(Job &j) {
+    if (j.present_only) {
+        j.present_only = false;
+#ifndef __EMSCRIPTEN__
+        wgpuSurfacePresent(g_surface);
+#endif
+        wgpuTextureViewRelease(j.view);
+        wgpuTextureRelease(j.texture);
+        j.view = nullptr, j.texture = nullptr;
+        return;
+    }
     const auto from = std::chrono::steady_clock::now();
     if (j.blit) wgpuQueueWriteBuffer(g_queue, g_blit_params, 0, j.blit_words, sizeof j.blit_words);
     j.blit = false;
@@ -4332,6 +4382,7 @@ static bool open_backend([[maybe_unused]] std::uint32_t backends, const char *na
     WGPUDeviceDescriptor dd = WGPU_DEVICE_DESCRIPTOR_INIT;
     dd.requiredLimits = &limits;
     WGPUFeatureName features[2];
+    wt::g_every = wt::every(), wt::g_on = wt::g_every != 0;
     g_timestamps = wgpuAdapterHasFeature(adapter, WGPUFeatureName_TimestampQuery);
     if (g_timestamps) features[dd.requiredFeatureCount++] = WGPUFeatureName_TimestampQuery;
     if (hw::enabled() && wgpuAdapterHasFeature(adapter, WGPUFeatureName_DualSourceBlending)) features[dd.requiredFeatureCount++] = WGPUFeatureName_DualSourceBlending;  // stored alpha in one draw; asked for only when the card path is on and the adapter offers it
@@ -5025,6 +5076,7 @@ void local_copy(const State &s) {
         hw::live_position(static_cast<std::uint32_t>(g_commands.size()));
         hw::live_reader(from.lo, from.hi);
         hw::live_writer(to.lo, to.hi);
+        not_outdated(to);
         hw::pal_write(static_cast<std::uint32_t>(buf >> 32) & 0x3FFFu, static_cast<std::uint32_t>(buf >> 48) & 0x3Fu, static_cast<std::uint32_t>(buf >> 56) & 0x3Fu, dx, dy, dx + static_cast<int>(w) - 1, dy + static_cast<int>(h) - 1);
     }
     if (hwcache::g_on)
@@ -5261,6 +5313,7 @@ bool trip_restore(std::uint32_t slot, std::uint32_t offset, std::uint32_t bytes)
     if (g_scale == 1)
         for (std::uint64_t at = r.lo; at < r.hi; at += 8192) g_rendered[(at >> 13) & 511u] = false;
     else mark_rendered(r);
+    not_outdated(r);
     if (g_dec_on) stamp_pages(r, g_scale != 1);
     return true;
 }
@@ -5912,6 +5965,22 @@ bool present(const DisplaySource &src) {
     submit(target);
     post::g_present_texture = nullptr;
     if (log.on) log.lap(log.submit);
+    // On a Mali the present returns when the chip has finished the picture, up to 60 ms in a heavy scene. A thread waits there, and the game goes on: the frames of a picture left
+    // out give the chip nothing. Whatever needs the queue next waits for it (drain).
+    static const bool hand_over = [] {
+        const std::string asked = os::env("PS2_PRESENT_THREAD");
+#ifdef __ANDROID__
+        return asked != "0";
+#else
+        return asked == "1";
+#endif
+    }();
+    if (hand_over && g_live && !post::g_presented_async && !log.on && !ps2::hitch::on()) {
+        post::Job &j = post::slot();
+        j.present_only = true, j.texture = st.texture, j.view = target;
+        post::go();
+        post::g_presented_async = true;
+    }
     if (!post::g_presented_async) {  // else the submit thread presents it and releases the texture (post)
 #ifndef __EMSCRIPTEN__
         ps2::hitch::enter_present_stage("presenting the picture (wgpuSurfacePresent)");
@@ -6092,6 +6161,8 @@ bool present_again() {
     wgpuTextureRelease(st.texture);
     return true;
 }
+
+std::array<std::uint64_t, 13> counts() { return hw::live_counts(); }
 
 double busy_ms() {
     if (!g_measured) return 0.0;

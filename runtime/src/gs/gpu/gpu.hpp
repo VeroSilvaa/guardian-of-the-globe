@@ -2,6 +2,7 @@
 
 #include "../gs.hpp"
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -58,6 +59,7 @@ bool present(const DisplaySource &src);
 std::uint32_t scale();
 void set_scale(std::uint32_t s);
 double busy_ms();
+std::array<std::uint64_t, 13> counts();  // gpu_counts() of ps2/system.hpp
 void stats();
 
 }

@@ -2,6 +2,7 @@
 
 #include "cpu.hpp"
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -166,6 +167,10 @@ bool parse_press(const std::string &spec, Press &press);
 bool parse_axis(const std::string &spec, AxisPress &press);
 bool load_patches(const std::string &path);
 double gpu_busy_ms();
+// What the fast way of drawing (hwdraw.cpp) did so far: draws, passes, batches and shapes left to the painter, pictures written back to memory, their pixels, depth
+// pictures written back, those written back for a texture, pictures loaded, their pixels, pixels copied for a draw that reads its own picture, textures decoded, setups that waited for a program.
+constexpr std::size_t kGpuCounts = 13;
+std::array<std::uint64_t, kGpuCounts> gpu_counts();
 void browser_yield();
 std::uint64_t frames_run();
 std::uint64_t primitives_drawn();
@@ -212,7 +217,7 @@ std::string recording_name();
 void keep_recording();  // the one being written is not replaced by the next attempts (any thread)
 // A save state of a place that holds the game back (host/perfmon.cpp), written without a word to the player into states/gargalos/<name>.state with the
 // card copy beside it: one for each place, the newest few kept, apart from the quick saves (F8 never loads them). Any thread; PS2_SLOW_STATES=0 turns it off.
-void quick_slow_save(const std::string &name);
+bool quick_slow_save(const std::string &name);  // false: not saved (a LAN game, or turned off)
 // The newest quick save, "" when there is none (--load-state newest).
 std::string quick_newest_state();
 

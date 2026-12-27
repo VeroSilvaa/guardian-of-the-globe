@@ -3,6 +3,7 @@
 // sprites with the graphics card's fixed-function rasterizer (render pipelines) instead of the compute-shader rasterizer in gs.wgsl. With PS2_GPU_BENCH=<vblank>,<reps>
 // it replays one captured frame as a measuring aid; without it the running game's plain shapes are drawn this way (the live_* functions).
 
+#include <array>
 #include <webgpu/webgpu.h>
 
 #include <cstdint>
@@ -113,6 +114,7 @@ void live_prepare();                           // submit: the data of the card's
 // write-backs) goes into it instead of a pass of its own. Returns the compute pass that is open afterwards (the same, another one, or null after a render pass);
 // the caller goes on with it or begins a new one.
 WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, WGPUComputePassEncoder pass);
+std::array<std::uint64_t, 13> live_counts();     // gpu_counts() of ps2/system.hpp; any thread
 void live_submitted();                         // submit: the work is handed over
 void live_stats();
 // PS2_GPU_HW_TIME=1: the window thread's time in wgpu's finish and submit, split by submits with and without card work. live_clock is 0 when the switch is off.

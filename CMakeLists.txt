@@ -304,6 +304,9 @@ if(NOT EMSCRIPTEN)
     # them (headers and the decoder only, no game needed): ninja ps2vu0inlinetest && ./ps2vu0inlinetest [rounds]
     add_executable(ps2vu0inlinetest EXCLUDE_FROM_ALL tests/vu0_inline.cpp recomp/r5900.cpp)
     target_include_directories(ps2vu0inlinetest PRIVATE runtime/include recomp)
+    # the four-lane arithmetic of the compiled VU0 programs against ps2/fpu.hpp, bit for bit; the quick ARM form too when built for the phone
+    add_executable(ps2vuexacttest EXCLUDE_FROM_ALL tests/test_vu_exact.cpp)
+    target_include_directories(ps2vuexacttest PRIVATE runtime/include)
     # VU control-flow, E-bit return, and ILW/branch-register timing regression fixture: ninja ps2vuregtest
     add_executable(ps2vuregtest EXCLUDE_FROM_ALL tests/test_vu_regression.cpp)
     target_include_directories(ps2vuregtest PRIVATE runtime/src)

@@ -193,6 +193,7 @@ fn axis_y(t: Tex, y: u32) -> Axis {
 }
 
 // the raw texel (palette index, 16-bit colour or 32-bit colour) at one position, no branches, so the four taps of a bilinear sample can be in flight together
+var<private> src_page: u32 = 0u;  // setup word 42
 var<private> sub_sample: u32 = 0u;  // which of a pixel's samples raw_axes reads (textures: the first)
 
 fn raw_axes(t: Tex, ax: Axis, ay: Axis) -> u32 {
@@ -226,8 +227,22 @@ fn target_raw(t: Tex, x: i32, y: i32) -> u32 {
     return c.x | (c.y << 8u) | (c.z << 16u) | (c.w << 24u);
 }
 
+// 8-bit indices out of a 32-bit picture (one of its channels), one page of 128 x 64 texels over one page of 64 x 32 pixels: the texel's byte in the page, from the table of the
+// format, says which pixel and which channel (the order of the words of a page of 32-bit colour, undone bit by bit). x, y: samples; setup word 42: where the page begins.
+fn page_byte(t: Tex, x: u32, y: u32, page: u32) -> u32 {
+    let n = tables[t.tf.table + axis_y(t, (y / SCALE) & 63u).lo + axis_x(t, (x / SCALE) & 127u).lo];
+    let w = n >> 2u;
+    let px = (w & 1u) | ((w >> 1u) & 6u) | ((w >> 3u) & 8u) | ((w >> 4u) & 16u) | ((w >> 5u) & 32u);
+    let py = ((w >> 1u) & 1u) | ((w >> 3u) & 6u) | ((w >> 4u) & 8u) | ((w >> 5u) & 16u);
+    let at = (vec2<u32>(page & 0xFFFFu, page >> 16u) + vec2<u32>(px, py)) * SCALE + vec2<u32>(x % SCALE, y % SCALE);
+    return u32(textureLoad(src_tex, vec2<i32>(at), 0)[n & 3u] * 255.0 + 0.5);
+}
+
 // edge_mem (setup word 41 bit 1): a texel past the picture's edge is read from graphics memory (the card path made sure memory is current there), not clamped to the edge
 fn target_texel(t: Tex, x: u32, y: u32, edge_mem: bool) -> vec4<f32> {
+    if (t.tpsm == 0x13u) {
+        return unpack(convert(t, page_byte(t, x, y, src_page)));
+    }
     if (!edge_mem && t.tpsm == 0x00u) {  // 32-bit colour from a 32-bit picture: the four channels are the texel
         return floor(textureLoad(src_tex, vec2<i32>(i32(x), i32(y)), 0) * 255.0 + vec4<f32>(0.5));
     }
@@ -380,6 +395,7 @@ fn shade(in: VOut) -> Shaded {
         let from_target = DIRECT && (ONLY_SRC == 2u || ONLY_SRC == 4u || (ONLY_SRC == 0u && (setups[b + 41u] & 1u) != 0u));
         let from_atlas = DIRECT && (ONLY_SRC == 3u || (ONLY_SRC == 0u && (setups[b + 41u] & 4u) != 0u));
         let place = vec2<u32>(dec & 0xFFFFu, dec >> 16u);
+        src_page = setups[b + 42u];
         let edge_mem = ONLY_SRC == 4u || (ONLY_SRC == 0u && (setups[b + 41u] & 2u) != 0u);
         var t: vec4<f32>;
         if (PROBE == 6u && from_atlas || PROBE == 7u && from_target || PROBE == 8u && !from_atlas && !from_target) {  // measuring aids (wrong picture): one source of texels left out

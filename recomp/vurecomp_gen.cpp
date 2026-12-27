@@ -83,7 +83,9 @@ std::string lane_mask(unsigned d) {
 // (generate()): with it false the sticky bits are left out, as they are already set.
 enum FlagMode { kFlagsEager, kFlagsLate, kFlagsEnd };
 
-Upper upper(std::uint32_t hi, bool flags_live, bool exact = false, FlagMode mode = kFlagsEager) {
+// seen: of a quick VU0 program (quick_vu0 below), the lanes of every register whose range has been looked at since they were written.
+using Seen = std::array<unsigned, 33>;
+Upper upper(std::uint32_t hi, bool flags_live, bool exact = false, FlagMode mode = kFlagsEager, Seen *seen = nullptr) {
     Upper u;
     const bool late_flags = mode != kFlagsEager;
     const auto set_flags = [&](const std::string &value, unsigned d) {
@@ -279,6 +281,57 @@ Upper upper(std::uint32_t hi, bool flags_live, bool exact = false, FlagMode mode
         else u.post += std::format("vstore({0}, vsel(vload({0}), uv, {1})); ", dst, lane_mask(d));
         u.sets_flags = flags;
         if (flags && flags_out) u.post += set_flags("uv", d);
+        return u;
+    }
+    // A VU0 program with two lanes or more: the exact arithmetic of fp:: on the whole register (xadd ... in vu_ops.hpp), the same bits.
+    if (exact && target != 0 && ((d & (d - 1u)) || seen) && (arithmetic || kind == Ftoi || kind == Itof)) {
+        std::string vs = vreg(fs), vb;
+        switch (src) {
+        case Vec: vb = vreg(ft); break;
+        case Bc: vb = std::format("vsplat({})", vf(ft, static_cast<int>(bc))); break;
+        case Q: vb = "vsplat(r.q)"; break;
+        default: vb = "vsplat(r.i)"; break;
+        }
+        if (outer) vs = std::format("vswz<1, 2, 0, 3>({})", vs), vb = std::format("vswz<2, 0, 1, 3>({})", vb);
+        std::string e;
+        switch (kind) {
+        case Add: e = std::format("xadd({}, {})", vs, vb); break;
+        case Sub: e = std::format("xsub({}, {})", vs, vb); break;
+        case Mul:
+        case Opmula: e = std::format("xmul({}, {})", vs, vb); break;
+        case Madd: e = std::format("xadd(vload(r.acc), xmul({}, {}))", vs, vb); break;
+        case Msub:
+        case Opmsub: e = std::format("xsub(vload(r.acc), xmul({}, {}))", vs, vb); break;
+        case Ftoi: e = std::format("xftoi({}, {}u)", vs, frac); break;
+        default: e = std::format("xitof({}, {}u)", vs, frac); break;
+        }
+        if (seen) {
+            const auto look = [&](unsigned reg, unsigned lanes) {
+                if (!reg || !(lanes & ~(*seen)[reg])) return;
+                u.pre += std::format("k.look<{}u>({}); ", lanes, reg == 32u ? "vload(r.acc)" : vreg(reg));
+                (*seen)[reg] |= lanes;
+            };
+            if (arithmetic) {
+                look(fs, d);
+                if (src == Vec) look(ft, d);
+                else if (src == Bc) look(ft, 8u >> bc);
+                else u.pre += std::format("k.look<15u>({}); ", vb);
+                if (kind == Madd || kind == Msub || kind == Opmsub) look(32u, d);
+                for (std::size_t at = 0; (at = e.find('x', at)) != std::string::npos; ++at)
+                    if (e.compare(at, 4, "xadd") == 0 || e.compare(at, 4, "xsub") == 0 || e.compare(at, 4, "xmul") == 0) e[at] = 'q';
+            }
+            (*seen)[target == kAcc ? 32u : static_cast<unsigned>(target)] &= ~d;
+        }
+        u.pre += std::format("const v4u uv = {}; ", e);
+        if (d == 0xF) u.post += std::format("vstore({}, uv); ", dst);
+        else u.post += std::format("vstore({0}, vsel(vload({0}), uv, {1})); ", dst, lane_mask(d));
+        u.sets_flags = flags;
+        if (seen && flags) u.post += std::format("k.push<{}u>(uv); ", d);
+        else if (flags && flags_out) u.post += set_flags("uv", d);
+        return u;
+    }
+    if (seen) {  // not one of a quick program
+        u.target = -2;
         return u;
     }
     for (int i = 0; i < 4; ++i) {
@@ -594,6 +647,58 @@ struct Calls {
     std::vector<std::uint32_t> returns;                          // the return addresses inside the program
     std::vector<std::uint32_t> targets;                          // both: where a jump through a register can go
 };
+
+// The quick form of a VU0 program that runs straight from its entry to its E bit, only loads and computes (no store, branch, flag read, division
+// or random number), as a block at the head of its function: qadd and qmul (vu_ops.hpp) in place of the exact integer arithmetic. When an
+// operand was outside their range the registers it wrote are put back and the function goes on with the exact form. Empty: not such a program.
+std::string quick_vu0(const Program &p) {
+    constexpr std::uint32_t kMask = 4095u;
+    Seen seen{};
+    std::array<bool, 33> written{};
+    std::string body;
+    bool flags = false, last = false, integers = false;
+    std::uint32_t pc = p.entry;
+    for (unsigned n = 0;; ++n, pc = (pc + 8u) & kMask) {
+        if (n == 256u) return {};
+        const std::uint32_t lo = word(p.code, pc), hi = word(p.code, pc + 4);
+        if (hi & 0x80000000u) return {};
+        const Lower l = lower(lo, pc, kMask, true, false);
+        if (!l.supported || l.jump) return {};
+        int loaded = 0;
+        const std::string_view code = l.code;
+        if (code.starts_with("set_vi(r, ") && std::count(code.begin(), code.end(), ';') == 1) {
+            integers = true;
+        } else if (!code.empty()) {
+            const auto at = code.find("std::memcpy(&r.vf[");
+            if (!code.starts_with("{ const std::uint8_t *q = qword(mem, r.vi[") || at == std::string_view::npos || !code.ends_with("], q, 16); } ") ||
+                std::count(code.begin(), code.end(), ';') != 2)
+                return {};
+            loaded = std::atoi(l.code.c_str() + at + 18);
+        }
+        const Upper u = upper(hi, true, true, kFlagsEager, &seen);
+        if (u.target == -2) return {};
+        if (u.pre.empty() && !u.post.empty()) return {};
+        const int target = u.pre.empty() ? 0 : u.target;
+        if (loaded && loaded == target) return {};
+        if (loaded) seen[static_cast<std::size_t>(loaded)] = 0, written[static_cast<std::size_t>(loaded)] = true;
+        if (target) written[target == kAcc ? 32u : static_cast<std::size_t>(target)] = true;
+        flags = flags || u.sets_flags;
+        body += "        { " + u.pre + l.code + u.post + "}\n";
+        if (last) break;
+        last = (hi & 0x40000000u) != 0;
+    }
+    if (!flags) return {};
+    std::string save, back;
+    if (integers) save = "std::uint8_t si[sizeof r.vi]; std::memcpy(si, &r.vi, sizeof si); ", back = "std::memcpy(&r.vi, si, sizeof si); ";
+    for (std::size_t i = 1; i < written.size(); ++i) {
+        if (!written[i]) continue;
+        const std::string reg = i == 32u ? "r.acc" : std::format("r.vf[{}]", i);
+        save += std::format("const v4u s{} = vload({}); ", i, reg);
+        back += std::format("vstore({}, s{}); ", reg, i);
+    }
+    return std::format("#ifdef PS2_VU0_QUICK\n    if (!vu::stopped()) {{\n        Vu0Quick k;\n        {}\n{}        if (k.good()) {{ k.finish(r); r.tpc = {}u; return; }}\n        {}\n    }}\n#endif\n",
+                       save, body, (pc + 8u) & kMask, back);
+}
 
 // false: the program cannot be compiled this way (it is left to the interpreter, as before).
 bool vu0_calls(const Program &p, const std::vector<std::uint32_t> &own, const std::vector<Program> *peers, Calls &c) {
@@ -983,7 +1088,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     // (it has no FSSET), and its sticky overflow bit is never set (vu_ops.hpp), so the sticky work would change nothing. That is
     // one branch per call instead of the sticky work at every flag site (in Silent Hill 2 and both God of War
     // games every call starts so).
-    std::string o = head + std::string(late_flags ? "    FlagPipeV fl;\n" : "    FlagPipe fl;\n") + std::string("    fl.start(r);\n    bool pend = false, pendj = false, ending = false;\n    std::uint32_t jpc = 0;\n    (void)pend;\n    (void)pendj;\n    (void)ending;\n    (void)jpc;\n") +
+    std::string o = head + (p.unit == 0 ? quick_vu0(p) : std::string()) + std::string(late_flags ? "    FlagPipeV fl;\n" : "    FlagPipe fl;\n") + std::string("    fl.start(r);\n    bool pend = false, pendj = false, ending = false;\n    std::uint32_t jpc = 0;\n    (void)pend;\n    (void)pendj;\n    (void)ending;\n    (void)jpc;\n") +
                     (moved ? std::format("    const std::uint32_t sh = (vu::entry() - {}u) & {}u;\n    (void)sh;\n", p.entry & kMask, kMask) : std::string());
     if (p.unit == 0) o += "    std::uint32_t steps = 0;\n";
     if (dyn) o += "    const Vu0Regs saved = r;\n    std::uint8_t saved_mem[4096];\n    std::memcpy(saved_mem, mem, sizeof saved_mem);\n";

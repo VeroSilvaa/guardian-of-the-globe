@@ -744,7 +744,7 @@ void quick_watchdog(bool) {}
 std::string quick_folder(const char *) { return {}; }
 std::string recording_name() { return {}; }
 void keep_recording() {}
-void quick_slow_save(const std::string &) {}
+bool quick_slow_save(const std::string &) { return false; }
 std::string quick_newest_state() { return {}; }
 #endif
 
@@ -1235,6 +1235,7 @@ bool parse_axis(const std::string &spec, AxisPress &press) {
 }
 
 double gpu_busy_ms() { return gs::gpu_busy_ms(); }
+std::array<std::uint64_t, kGpuCounts> gpu_counts() { return gs::gpu_counts(); }
 
 #ifdef __EMSCRIPTEN__
 EM_ASYNC_JS(void, ps2_browser_yield, (), {

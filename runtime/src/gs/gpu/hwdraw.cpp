@@ -3161,7 +3161,7 @@ void run(Context &ctx, std::vector<Sub> &subs, unsigned reps, void (*wait)(), vo
 //
 // The model of the card's pictures. A *target* is a picture the card holds for one colour buffer (base, width, format); it carries a depth
 // picture of the same size that is paired with one depth buffer at a time. Each picture has three rectangles: `valid` (the texture holds the real contents there),
-// `stale` (memory is newer than the texture there: someone else wrote it) and `drawn` (the texture is newer than memory there: a write-back writes only this).
+// `stale` (pages where memory is newer than the texture: someone else wrote it) and `drawn` (the texture is newer than memory there: a write-back writes only this).
 // Everything that reads graphics memory calls live_reader / live_writer / live_painter at the point of the command stream where it happens (gpu.cpp); the
 // calls put write-backs (and, at the next draw, loads) into the card's list of work, which submit() runs in order with the compute commands.
 // ======================================================================================================================================================
@@ -3192,7 +3192,8 @@ struct Gen {
         WGPUBindGroup group = nullptr;
     };
     std::uint64_t sampled = ~0ull;  // the submit (LV.serial) in which a draw samples this picture
-    static constexpr int kSrcGroups = 16;
+    bool kept = false;              // one of g_kept: it is never drawn on again while it stands for its words
+    static constexpr int kSrcGroups = 48;
     SrcGroup src_groups[kSrcGroups];  // render bind groups whose texture is another picture or the shadow copy, most recent first
     ~Gen() {
         for (SrcGroup &s : src_groups)
@@ -3216,8 +3217,12 @@ struct Tgt {
     bool paired = false;                // the depth picture belongs to the depth buffer (zbp, zpsm)
     std::uint32_t zbp = 0, zpsm = 0;
     std::uint32_t fmt[kSetupWords] = {};  // a setup of this target's batches: the format words the load and store shaders read
-    std::unique_ptr<Gen> g;
-    Rect valid, stale, drawn, zvalid, zstale, zdrawn;
+    std::shared_ptr<Gen> g;
+    Rect valid, drawn, zvalid, zstale, zdrawn;
+    Pg stale;                           // the pages of `pages` where memory is newer than the colour picture, and
+    struct Part { std::uint8_t x0, y0, x1, y1; };
+    Rect loaded;                        // the box loaded last because it was stale (make_current)
+    std::array<Part, 512> old;          // which part of each of those pages (one rectangle; opaque strips drawn side by side make it smaller)
     Pg pages, dpages, zpages, zdpages;  // pages of memory the rectangles above cover (valid, drawn; the depth's valid, drawn)
     std::uint64_t used = 0;
     std::uint32_t seq = 0, zseq = 0;    // the order of the last colour and depth draw, so write-backs keep the chip's order
@@ -3263,7 +3268,7 @@ struct Live {
     bool on = false;
     Context ctx{};
     std::vector<std::unique_ptr<Tgt>> targets;
-    std::vector<std::unique_ptr<Gen>> retired;
+    std::vector<std::shared_ptr<Gen>> retired;
     std::vector<Vtx> vertices;
     std::vector<std::uint32_t> setups;                   // kHwSetup words per record: the batches' setups, then the copies the sync shaders read
     std::vector<std::array<std::uint32_t, 64>> params;   // 256 bytes each, a dynamic offset
@@ -3330,6 +3335,11 @@ void sync_op(LOp::Kind kind, Tgt &t, const Rect &d) {
 
 // ---- write-backs: the card's picture goes to memory
 // The pages of `only` that the card holds newer (dpages), as rectangles of the picture: a page is 64 x 32 pixels, 64 x 64 with 16 bits.
+struct Tgt;
+std::uint32_t page_rows(std::uint32_t psm);
+Rect meet(const Rect &a, const Rect &b);
+template <class Each>
+void stale_boxes(const Tgt &t, const Rect &in, Each each);
 template <class Each>
 void page_boxes(std::uint32_t base, std::uint32_t bw, std::uint32_t psm, const Pg &pages, const Rect &in, Each each) {
     const int ph = (psm & 0xFu) == 2 || (psm & 0xFu) == 0xAu ? 64 : 32, per_row = static_cast<int>(std::max(bw, 1u));
@@ -3355,6 +3365,13 @@ void page_boxes(std::uint32_t base, std::uint32_t bw, std::uint32_t psm, const P
 
 void store_color(Tgt &t, std::uint64_t &why) {
     const Rect d = t.g ? clipped(*t.g, t.drawn) : Rect();
+    if (!d.empty() && (t.dpages & t.stale).any())  // a page drawn on in part, whose rest is older than memory: the box written back may hold that rest, so it is loaded first
+        stale_boxes(t, d, [&](std::uint32_t page, const Rect &r) {
+            if (!t.dpages[page] || r.empty()) return;
+            sync_op(LOp::Load, t, r);
+            t.stale.reset(page);
+            ++LV.st.loads, LV.st.load_px += static_cast<std::uint64_t>(r.x1 - r.x0 + 1) * (r.y1 - r.y0 + 1);
+        });
     if (!d.empty())
         page_boxes(t.fbp, t.fbw, t.fpsm, t.dpages, d, [&](const Rect &r) {
             sync_op(LOp::Store, t, r);
@@ -3411,7 +3428,8 @@ void store_all(Tgt &t, std::uint64_t &why) {
 }
 
 void forget_color(Tgt &t) {
-    t.valid = t.stale = t.drawn = Rect();
+    t.valid = t.drawn = Rect();
+    t.stale.reset();
     t.pages.reset();
     t.dpages.reset();
 }
@@ -3487,6 +3505,10 @@ void purge_src(std::uint64_t id) {
 
 void retire(Tgt &t) {
     if (!t.g) return;
+    if (t.g->kept) {  // g_kept goes on holding it
+        t.g.reset();
+        return;
+    }
     if (t.g->shadow) LV.bytes -= static_cast<std::uint64_t>(t.g->w) * t.g->h * 4 * g_up * g_up;
     LV.bytes -= static_cast<std::uint64_t>(t.g->w) * t.g->h * 8 * g_up * g_up;
     LV.retired.push_back(std::move(t.g));
@@ -3685,9 +3707,11 @@ Rect meet(const Rect &a, const Rect &b) {
 std::uint64_t area(const Rect &r) { return r.empty() ? 0 : static_cast<std::uint64_t>(r.x1 - r.x0 + 1) * static_cast<std::uint64_t>(r.y1 - r.y0 + 1); }
 
 // One box of a colour picture loaded from memory, after whatever the card holds newer in those pages has gone back (`keep`: that picture's colour need not, see below).
+void fresh_copy(Tgt &t);
 void load_box(Tgt &t, const Rect &r, const Tgt *keep) {
     t.same_gen = 0;  // (memory may hold something else than what was drawn: same_words)
     if (r.empty()) return;
+    if (t.g->kept) fresh_copy(t);
     Pg pn;
     pages_of(t.fbp, t.fbw, t.fpsm, r.x0, r.y0, r.x1, r.y1, pn);
     write_back(pn, LV.st.by_load, keep);
@@ -3701,11 +3725,49 @@ void load_box(Tgt &t, const Rect &r, const Tgt *keep) {
 // written back, this picture's own included. A part that was never loaded makes the valid rectangle grow: only the new strips around the old valid rectangle are loaded
 // (at most four boxes), and this picture's own drawn part needs no write-back for them, because it lies inside the old valid rectangle (a draw makes its box valid first)
 // and a load reads only the pixels of its boxes. (Loading the whole grown rectangle would also write the picture back and, for 16-bit colour, cut what it holds to 5 bits.)
+template <class Each>
+void stale_boxes(const Tgt &t, const Rect &in, Each each) {  // each(page, box): the old part of every page that has one, where it meets `in`
+    if (in.empty() || t.stale.none()) return;
+    const int ph = static_cast<int>(page_rows(t.fpsm));
+    for (int py = in.y0 / ph; py <= in.y1 / ph; ++py)
+        for (int px = in.x0 / 64; px <= in.x1 / 64; ++px) {
+            const std::uint32_t page = (t.fbp / 32 + static_cast<std::uint32_t>(px) + static_cast<std::uint32_t>(py) * t.fbw) & 511u;
+            if (!t.stale[page]) continue;
+            const Tgt::Part &o = t.old[page];
+            Rect box;
+            box.add(px * 64 + o.x0, py * ph + o.y0, px * 64 + o.x1, py * ph + o.y1);
+            if (inter(box, in)) each(page, meet(box, t.valid));
+        }
+}
+
 void make_current(Tgt &t, const Rect &need) {
     const bool grow = !covers(t.valid, need);
-    if (!grow && !inter(t.stale, need)) return;
-    if (!t.stale.empty()) load_box(t, meet(t.stale, t.valid), nullptr);
-    t.stale = Rect();
+    if (t.stale.any()) {  // only the pages that are needed: a game may use a corner of a buffer whose memory it used for something else meanwhile
+        // A picture worked through in strips from left to right loads its second strip with all that follow: each load by itself ends the render pass.
+        Rect want = meet(t.valid, need);
+        if (t.fpsm != 0) want = t.valid;
+        else if (!want.empty() && !t.loaded.empty() && want.x0 <= t.loaded.x1 + 1 && want.x1 > t.loaded.x1 && want.y0 / 32 == t.loaded.y0 / 32 && want.y1 / 32 == t.loaded.y1 / 32) want.x1 = t.valid.x1;
+        std::vector<Rect> boxes;  // pages beside or below one another in one load
+        stale_boxes(t, want, [&](std::uint32_t page, const Rect &r) {
+            t.stale.reset(page);
+            if (r.empty()) return;
+            if (!boxes.empty() && boxes.back().y0 == r.y0 && boxes.back().y1 == r.y1 && boxes.back().x1 + 1 == r.x0) boxes.back().x1 = r.x1;
+            else boxes.push_back(r);
+        });
+        std::size_t n = 0;
+        for (const Rect r : boxes) {
+            bool joined = false;
+            for (std::size_t k = 0; k < n && !joined; ++k)
+                if (boxes[k].x0 == r.x0 && boxes[k].x1 == r.x1 && boxes[k].y1 + 1 == r.y0) boxes[k].y1 = r.y1, joined = true;
+            if (!joined) boxes[n++] = r;
+        }
+        boxes.resize(n);
+        for (const Rect &r : boxes) load_box(t, r, &t);
+        if (!boxes.empty()) {
+            t.loaded = Rect();
+            for (const Rect &r : boxes) t.loaded = unite(t.loaded, r);
+        }
+    }
     if (!grow) return;
     const Rect u = unite(t.valid, need), v = t.valid;
     if (v.empty()) {
@@ -3729,19 +3791,49 @@ void drawn_over(Tgt &t, const Rect &box) {
     if (t.valid.empty()) {
         Pg p;
         pages_of(t.fbp, t.fbw, t.fpsm, box.x0, box.y0, box.x1, box.y1, p);
-        t.valid = box, t.stale = Rect(), t.pages |= p;
+        t.valid = box, t.stale.reset(), t.pages |= p;
         return;
     }
-    if (t.stale.empty() || !covers(t.valid, box)) return;
-    Rect &s = t.stale;
-    if (box.x0 <= s.x0 && box.x1 >= s.x1) {
-        if (box.y0 <= s.y0 && box.y1 >= s.y0) s.y0 = box.y1 + 1;
-        else if (box.y1 >= s.y1 && box.y0 <= s.y1) s.y1 = box.y0 - 1;
-    } else if (box.y0 <= s.y0 && box.y1 >= s.y1) {
-        if (box.x0 <= s.x0 && box.x1 >= s.x0) s.x0 = box.x1 + 1;
-        else if (box.x1 >= s.x1 && box.x0 <= s.x1) s.x1 = box.x0 - 1;
-    }
-    if (s.empty()) s = Rect();
+    if (t.stale.none() || !covers(t.valid, box)) return;
+    const int ph = static_cast<int>(page_rows(t.fpsm));
+    stale_boxes(t, box, [&](std::uint32_t page, Rect p) {
+        const int x = p.x0 & ~63, y = p.y0 / ph * ph;
+        if (box.x0 <= p.x0 && box.x1 >= p.x1) {
+            if (box.y0 <= p.y0) p.y0 = std::max(p.y0, box.y1 + 1);
+            else if (box.y1 >= p.y1) p.y1 = std::min(p.y1, box.y0 - 1);
+        } else if (box.y0 <= p.y0 && box.y1 >= p.y1) {
+            if (box.x0 <= p.x0) p.x0 = std::max(p.x0, box.x1 + 1);
+            else if (box.x1 >= p.x1) p.x1 = std::min(p.x1, box.x0 - 1);
+        }
+        if (p.empty()) t.stale.reset(page);
+        else t.old[page] = {static_cast<std::uint8_t>(p.x0 - x), static_cast<std::uint8_t>(p.y0 - y), static_cast<std::uint8_t>(p.x1 - x), static_cast<std::uint8_t>(p.y1 - y)};
+    });
+}
+
+// The valid rectangle grows to take `box` in, and what is new in it counts as old instead of being loaded now: only where whole pages are added (a page keeps one old rectangle).
+void grow_later(Tgt &t, const Rect &box) {
+    if (t.fpsm != 0 || t.valid.empty() || covers(t.valid, box)) return;
+    const Rect v = t.valid, u = unite(v, box);
+    if (v.x0 % 64 || v.y0 % 32 || (v.x1 + 1) % 64 || (v.y1 + 1) % 32 || u.x0 % 64 || u.y0 % 32 || (u.x1 + 1) % 64 || (u.y1 + 1) % 32) return;
+    Pg pv, pu;
+    pages_of(t.fbp, t.fbw, t.fpsm, v.x0, v.y0, v.x1, v.y1, pv);
+    pages_of(t.fbp, t.fbw, t.fpsm, u.x0, u.y0, u.x1, u.y1, pu);
+    const Pg added = pu & ~pv;
+    t.pages |= pu;
+    t.valid = u;
+    t.stale |= added;
+    for (std::size_t i = 0; i < added.size(); ++i)
+        if (added[i]) t.old[i] = {0, 0, 63, 31};
+}
+
+// Memory was written in these pages: the picture is old there. A 16-bit picture counts as old as a whole, as it always did: loading it cuts its colours to 5 bits, so what is
+// loaded and what is not would show.
+void now_stale(Tgt &t, const Pg &p) {
+    if (!(t.pages & p).any() || t.valid.empty()) return;
+    const Pg q = t.fpsm == 0 ? t.pages & p : t.pages;
+    t.stale |= q;
+    for (std::size_t i = 0; i < q.size(); ++i)
+        if (q[i]) t.old[i] = {0, 0, 63, static_cast<std::uint8_t>(page_rows(t.fpsm) - 1)};
 }
 
 void make_current_z(Tgt &t, const Rect &need) {
@@ -3858,37 +3950,40 @@ const Look &look_of(const std::uint32_t *s) { return entry_of(s).look; }
 // render pass at every turn. Drawn again after it was sampled, it goes on in a texture of its own, a copy of what it held: the earlier draws keep theirs, so all the
 // small pictures can be drawn first (small_first) and the frame in one pass.
 constexpr int kSmall = 256 * 256;  // pixels: the copy must cost less than the pass it saves
-std::vector<std::unique_ptr<Gen>> g_spare, g_resting;  // pictures to use again; those the open submit still samples
-void fresh_copy(Tgt &t) {
-    if (!g_sink || t.g->sampled != LV.serial || t.g->w * t.g->h > kSmall) return;
-    std::unique_ptr<Gen> n;
+std::vector<std::shared_ptr<Gen>> g_spare, g_resting;  // pictures to use again; those the open submit still samples
+std::shared_ptr<Gen> spare_gen(int w, int h) {
     for (auto &p : g_spare)
-        if (p->w == t.g->w && p->h == t.g->h) {
-            n = std::move(p);
+        if (p->w == w && p->h == h) {
+            std::shared_ptr<Gen> n = std::move(p);
             p = std::move(g_spare.back());
             g_spare.pop_back();
-            break;
+            return n;
         }
-    if (!n) n = make_gen(t.g->w, t.g->h);
+    return make_gen(w, h);
+}
+void fresh_copy(Tgt &t) {
+    if (!t.g->kept && (!g_sink || t.g->sampled != LV.serial || t.g->w * t.g->h > kSmall)) return;
+    std::shared_ptr<Gen> n = spare_gen(t.g->w, t.g->h);
     LOp &o = push_op(LOp::Clone, n.get());
     o.src = t.g.get();
     o.x = t.zvalid.empty() ? 0 : 1;  // with its depth
-    g_resting.push_back(std::move(t.g));
+    if (!t.g->kept) g_resting.push_back(std::move(t.g));
     t.g = std::move(n);
 }
 
 // A game may draw the very same small picture before each of its uses (the shadow of every enemy: eight times a frame in the first level). When nothing changed the picture
 // since, drawing it again changes nothing, and neither the draw nor the copy that fresh_copy makes for it is needed. `words` gets what decides the picture: true when the
-// batch reads nothing of what it draws on (no blending, no depth) and every texture has a number that stands for its bytes and its palette.
+// batch reads nothing of what it draws on (no blending, no depth) and every texture has a number that stands for its bytes and its palette. `whole`: the batch first draws
+// over the whole picture (covers_all), so blending reads only what the batch itself drew.
 bool g_same = true;  // PS2_GPU_HW_SAME=0: every batch is drawn
 std::uint64_t g_same_skipped = 0;
-bool same_words(const LiveBatch &b, const std::vector<Look> &looks, std::vector<std::uint64_t> &words) {
+bool same_words(const LiveBatch &b, const std::vector<Look> &looks, std::vector<std::uint64_t> &words, bool whole) {
     words.clear();
     if (b.prim_count > 16 || b.setup_count > 16) return false;
     for (std::uint32_t i = 0; i < b.setup_count; ++i) {
         const Look &l = looks[i];
         const std::uint32_t *s = b.setups + static_cast<std::size_t>(i) * kSetupWords;
-        if (!l.ok || l.blend || l.premul || l.two_pass || l.alpha_two || l.zwrite || l.ztest != 0) return false;
+        if (!l.ok || (!whole && (l.blend || l.premul || l.two_pass || l.alpha_two)) || l.zwrite || l.ztest != 0) return false;
         if ((s[0] & 2u) && !(b.idents && b.idents[i])) return false;
         words.push_back((s[0] & 2u) ? b.idents[i] : 0);
         for (std::uint32_t k = 0; k < kSetupWords; ++k) words.push_back(k == 22 ? 0 : s[k]);  // 22: the place of the palette, new at every load of the same one
@@ -3896,6 +3991,85 @@ bool same_words(const LiveBatch &b, const std::vector<Look> &looks, std::vector<
     words.push_back(b.setup_count);
     for (std::uint32_t k = 0; k < b.prim_count * kPrimWords; ++k) words.push_back(b.prims[k]);
     return true;
+}
+
+// Does the batch begin by drawing, opaquely, over every pixel of a w x h picture? One sprite, or two triangles that are the halves of one rectangle.
+bool covers_all(const LiveBatch &b, const std::vector<Look> &looks, const std::vector<std::uint8_t> &has_alt, int w, int h) {
+    if (!b.prim_count) return false;
+    const std::uint32_t *r = b.prims, *s = b.setups + static_cast<std::size_t>(r[0]) * kSetupWords;
+    const Look &l = looks[r[0]];
+    if (!l.ok || l.skip || l.blend || l.premul || l.two_pass || l.alpha_two || has_alt[r[0]] || l.mask != 15 || l.zwrite || l.ztest != 0) return false;
+    if ((s[0] & 64u) && (s[7] & 7u) != 1u) return false;
+    if ((s[10] & 0xFFFFu) != 0 || (s[11] & 0xFFFFu) != 0 || static_cast<int>(s[10] >> 16) < w - 1 || static_cast<int>(s[11] >> 16) < h - 1) return false;
+    const float W = static_cast<float>(w), H = static_cast<float>(h);
+    if ((r[1] & 3u) == 1) return f(r[4]) <= 0.0f && f(r[5]) <= 0.0f && f(r[4]) + f(r[6]) >= W && f(r[5]) + f(r[7]) >= H;
+    const std::uint32_t *q = r + kPrimWords;
+    if (b.prim_count < 2 || (r[1] & 3u) != 0 || (q[1] & 3u) != 0 || q[0] != r[0]) return false;
+    float x0 = f(r[4]), x1 = x0, y0 = f(r[5]), y1 = y0;
+    for (int k = 1; k < 3; ++k) x0 = std::min(x0, f(r[4 + 2 * k])), x1 = std::max(x1, f(r[4 + 2 * k])), y0 = std::min(y0, f(r[5 + 2 * k])), y1 = std::max(y1, f(r[5 + 2 * k]));
+    if (!(x0 <= 0.0f && y0 <= 0.0f && x1 >= W && y1 >= H)) return false;
+    const auto corners = [&](const std::uint32_t *t) {  // the corners of the rectangle the triangle has; 0: another point
+        unsigned m = 0;
+        for (int k = 0; k < 3; ++k) {
+            const float x = f(t[4 + 2 * k]), y = f(t[5 + 2 * k]);
+            if ((x != x0 && x != x1) || (y != y0 && y != y1)) return 0u;
+            m |= 1u << ((x == x1 ? 1 : 0) + (y == y1 ? 2 : 0));
+        }
+        return m;
+    };
+    const unsigned a = corners(r) ^ 15u, c = corners(q) ^ 15u;  // the one corner each lacks: opposite ones
+    return (a == 1 && c == 8) || (a == 8 && c == 1) || (a == 2 && c == 4) || (a == 4 && c == 2);
+}
+
+// Enemies, coins and marks on the ground each have such a picture, and a fight draws the same dozen again and again in turns, up to 60 times an image, one render pass each. The
+// last ones stay on the card with the words that made them: a batch with the same words takes the picture made then. Only for batches that draw over the whole picture.
+struct Kept {
+    std::uint64_t hash = 0, used = 0, serial = ~0ull;  // `serial`: the last submit that drew or took it, whose ops may still sample it
+    std::vector<std::uint64_t> words;
+    std::shared_ptr<Gen> g;
+};
+constexpr std::size_t kKept = 48;
+bool g_keep_small = true;  // PS2_GPU_HW_KEEP=0: off
+std::vector<Kept> g_kept;
+std::uint64_t g_kept_taken = 0, g_kept_made = 0, g_kept_use = 0;
+// Gives `t` the picture these words make: true when it is there already, false when `t` got one that the batch is about to draw.
+bool take_kept(Tgt &t, const std::vector<std::uint64_t> &words) {
+    const int w = t.g->w, h = t.g->h;
+    std::uint64_t hash = 1469598103934665603ull;
+    for (std::uint64_t v : words) hash = (hash ^ v) * 1099511628211ull, hash ^= hash >> 29;
+    const auto give = [&](Kept &k) {
+        k.used = ++g_kept_use, k.serial = LV.serial;
+        if (!t.g->kept) g_resting.push_back(std::move(t.g));
+        t.g = k.g;
+    };
+    for (Kept &k : g_kept)
+        if (k.hash == hash && k.g->w == w && k.g->h == h && k.words == words) {
+            give(k);
+            ++g_kept_taken;
+            return true;
+        }
+    Kept *at = nullptr;
+    if (g_kept.size() < kKept) {
+        at = &g_kept.emplace_back();
+    } else {  // the one not used for longest that neither this submit nor a target holds
+        for (Kept &k : g_kept)
+            if (k.serial != LV.serial && k.g.use_count() == 1 && k.g->sampled != LV.serial && (!at || k.used < at->used)) at = &k;
+        if (!at) {
+            fresh_copy(t);
+            return false;
+        }
+        at->g->kept = false;
+        g_spare.push_back(std::move(at->g));
+    }
+    at->hash = hash, at->words = words, at->g = spare_gen(w, h);
+    at->g->kept = true;
+    give(*at);
+    ++g_kept_made;
+    return false;
+}
+void drop_kept() {
+    for (Kept &k : g_kept) k.g->kept = false;
+    g_kept.clear();
 }
 
 // ---- textures kept converted
@@ -4010,6 +4184,12 @@ bool used_rect(const std::uint32_t *s, const UsedTex &u, Rect &out) {
     return true;
 }
 
+bool one_to_one(const std::uint32_t *r) {
+    const float x = f(r[4]), y = f(r[5]), w = f(r[6]), h = f(r[7]), u0 = f(r[15]), v0 = f(r[16]), u1 = f(r[18]), v1 = f(r[19]);
+    const auto whole = [](float v) { return v == std::floor(v); };
+    return w > 0.0f && h > 0.0f && u1 - u0 == w * 16.0f && v1 - v0 == h * 16.0f && whole(x) && whole(y) && whole((u0 - 8.0f) / 16.0f) && whole((v0 - 8.0f) / 16.0f);
+}
+
 void used_texels(const LiveBatch &b, std::vector<UsedTex> &used) {
     used.assign(b.setup_count, UsedTex());
     for (std::uint32_t i = 0; i < b.prim_count; ++i) {  // the texture coordinates of every shape (the interpolated s/q lies between the corners' when q > 0)
@@ -4038,6 +4218,9 @@ void used_texels(const LiveBatch &b, std::vector<UsedTex> &used) {
                 };
                 acc(at(r[2] & 0xFFFFu, 4, 6, 15, 18), at(r[2] >> 16, 5, 7, 16, 19), 1.0f);
                 acc(at(r[3] & 0xFFFFu, 4, 6, 15, 18), at(r[3] >> 16, 5, 7, 16, 19), 1.0f);
+            } else if (fst && one_to_one(r)) {  // filtered, a texel a pixel, each read at its centre: the taps beside it weigh nothing
+                acc(f(r[15]) + (static_cast<float>(r[2] & 0xFFFFu) - f(r[4])) * 16.0f, f(r[16]) + (static_cast<float>(r[2] >> 16) - f(r[5])) * 16.0f, 1.0f);
+                acc(f(r[15]) + (static_cast<float>(r[3] & 0xFFFFu) - f(r[4])) * 16.0f, f(r[16]) + (static_cast<float>(r[3] >> 16) - f(r[5])) * 16.0f, 1.0f);
             } else {
                 u.tight = false;
                 acc(f(r[15]), f(r[16]), f(r[20]));
@@ -4253,12 +4436,94 @@ bool split_double(const LiveBatch &b, LiveBatch &out, std::vector<std::uint32_t>
     return true;
 }
 
+// The heat haze of Heatblast's special attacks reads a 32-bit picture as 8-bit indices (one colour channel through a palette) one page at a time: the page is the texture and another
+// page, at the same place of a second picture, is the frame buffer (35 batches of 192 small sprites an image). Here such a batch becomes a draw on that second picture, which
+// samples the first one: `src` is the picture, `page` the pixel where its page begins. Everything is checked first; false: the batch is drawn as it came.
+struct PageBatch {
+    Tgt *src = nullptr;
+    int x = 0, y = 0;
+    std::vector<std::uint32_t> prims, setup;
+};
+bool page_shaped(const std::uint32_t *s) {
+    return (s[0] & 2u) && s[14] == 0x13u && s[13] == 2u && s[2] > 2u && !((s[12] | s[1]) & 31u) && s[12] != s[1] && (s[12] > s[1] ? s[12] - s[1] : s[1] - s[12]) <= s[2] * 32u;
+}
+bool page_batch(const LiveBatch &b, LiveBatch &out, PageBatch &p) {
+    p.src = nullptr;
+    const std::uint32_t *s = b.setups;
+    if (b.setup_count != 1 || b.fpsm != 0 || b.zwrite || !page_shaped(s) || (s[0] & 16384u) || !(s[0] & 16u) || !g_feedback || g_eager || !g_sink) return false;
+    if ((s[10] & 0xFFFFu) != 0 || (s[11] & 0xFFFFu) != 0 || (s[10] >> 16) < 63 || (s[11] >> 16) < 31) return false;
+    for (auto &t : LV.targets) {
+        if (!t->g || t->fpsm != 0 || t->fbw != b.fbw || t->fbp > s[12] || t->drawn.empty()) continue;
+        const std::uint32_t page = (s[12] - t->fbp) / 32;
+        const int x = static_cast<int>(page % b.fbw) * 64, y = static_cast<int>(page / b.fbw) * 32;
+        Rect in;
+        in.add(x, y, x + 63, y + 31);
+        if (page * 32 > b.fbp || b.fbp - page * 32 == t->fbp || !t->dpages[(s[12] / 32) & 511u] || !covers(t->valid, in)) continue;
+        p.src = t.get(), p.x = x, p.y = y;
+        break;
+    }
+    if (!p.src) return false;
+    const auto stays = [&](float lo, float hi, std::uint32_t lg, std::uint32_t mode, std::uint32_t region, int size) {  // every texel read lies in the page
+        if (!(lo >= 0.0f) || !(hi <= static_cast<float>(std::min(size, 1 << lg)) * 16.0f)) return false;
+        return mode < 2 || (mode == 3 && (region >> 16) < static_cast<std::uint32_t>(size));  // (region repeat: clears bits of the coordinate and sets those of the region)
+    };
+    p.prims.assign(b.prims, b.prims + static_cast<std::size_t>(b.prim_count) * kPrimWords);
+    for (std::uint32_t i = 0; i < b.prim_count; ++i) {
+        std::uint32_t *q = p.prims.data() + static_cast<std::size_t>(i) * kPrimWords;
+        const float x0 = f(q[4]), y0 = f(q[5]), w = f(q[6]), h = f(q[7]);
+        if ((q[1] & 3u) != 1 || x0 != static_cast<float>(q[2] & 0xFFFFu) || y0 != static_cast<float>(q[2] >> 16) || x0 + w != static_cast<float>((q[3] & 0xFFFFu) + 1) ||
+            y0 + h != static_cast<float>((q[3] >> 16) + 1) || x0 + w > 64.0f || y0 + h > 32.0f)
+            return false;
+        if (!stays(std::min(f(q[15]), f(q[18])), std::max(f(q[15]), f(q[18])), s[15] & 0xFFu, (s[7] >> 24) & 3u, s[18], 128) ||
+            !stays(std::min(f(q[16]), f(q[19])), std::max(f(q[16]), f(q[19])), s[15] >> 8, (s[7] >> 26) & 3u, s[19], 64))
+            return false;
+        const std::uint32_t move = static_cast<std::uint32_t>(p.x) | (static_cast<std::uint32_t>(p.y) << 16);
+        q[2] += move, q[3] += move;
+        const float nx = x0 + static_cast<float>(p.x), ny = y0 + static_cast<float>(p.y);
+        std::memcpy(&q[4], &nx, 4), std::memcpy(&q[5], &ny, 4);
+    }
+    p.setup.assign(s, s + kSetupWords);
+    out = b;
+    out.fbp = b.fbp - static_cast<std::uint32_t>(p.y / 32 * static_cast<int>(b.fbw) + p.x / 64) * 32;
+    p.setup[1] = out.fbp;
+    p.setup[10] = (b.fbw * 64 - 1) << 16, p.setup[11] = 2047u << 16;
+    out.prims = p.prims.data(), out.setups = p.setup.data(), out.idents = nullptr, out.read_count = 0;
+    out.minx += p.x, out.maxx += p.x, out.miny += p.y, out.maxy += p.y;
+    return true;
+}
+
+// A 24-bit frame over a picture the card holds as 32-bit (the game keeps its alpha that way): drawn on that picture with the alpha masked, which is the same thing, instead of
+// on a picture of its own that takes the other's place by way of the memory.
+void as_the_32(const LiveBatch &b, LiveBatch &out, std::vector<std::uint32_t> &setups) {
+    static const bool on = os::env("PS2_GPU_HW_AS32") != "0";
+    if (!on || b.fpsm != 1) return;
+    const Tgt *held = find_target(b.fbp, b.fbw, 0);
+    if (!held || !held->g || held->drawn.empty()) return;
+    for (std::uint32_t i = 0; i < b.setup_count; ++i) {
+        const std::uint32_t *s = b.setups + static_cast<std::size_t>(i) * kSetupWords;
+        if ((s[0] & 8u) && ((s[7] >> 16) & 3u) == 1u) return;  // blends with the frame's alpha, which counts as 0x80 in a 24-bit frame
+    }
+    setups.assign(b.setups, b.setups + static_cast<std::size_t>(b.setup_count) * kSetupWords);
+    for (std::uint32_t i = 0; i < b.setup_count; ++i) setups[static_cast<std::size_t>(i) * kSetupWords + 3] = 0, setups[static_cast<std::size_t>(i) * kSetupWords + 4] |= 0xFF000000u;
+    out = b;
+    out.setups = setups.data(), out.fpsm = 0;
+}
+
 bool batch(const LiveBatch &given) {
     static std::vector<std::uint32_t> as_24, both;
     LiveBatch changed = given;
     if (given.zte && given.zpsm == 0x30 && !clear_two_halves(given, changed, as_24, both) && !clear_as_24(given, changed, as_24)) return false;
     static std::vector<std::uint32_t> two_setups, two_prims;
     static std::vector<std::uint64_t> two_idents;
+    static PageBatch paged;
+    paged.src = nullptr;
+    if (page_shaped(given.setups)) {
+        static const bool as_picture = os::env("PS2_GPU_HW_BYTES") != "painter";
+        static const bool as_it_came = os::env("PS2_GPU_HW_BYTES") == "card";
+        if (!as_it_came && (!as_picture || !page_batch(given, changed, paged))) return false;  // the painter works on the memory itself: far better than a target, a texture and a pass a page
+    }
+    static std::vector<std::uint32_t> as_32;
+    if (!paged.src) as_the_32(changed, changed, as_32);
     split_double(changed, changed, two_setups, two_prims, two_idents);
     const LiveBatch &b = changed;
     const std::uint32_t nset = b.setup_count;
@@ -4371,9 +4636,11 @@ bool batch(const LiveBatch &given) {
     ensure_gen(T, B.y1 + 1, b.frame);
     evict_for(&T);
     static std::vector<std::uint64_t> words;
-    const bool repeatable = g_same && T.g->w * T.g->h <= kSmall && same_words(b, looks, words);
-    bool again = repeatable && T.same_gen == T.g->id && T.same_seq == T.seq && T.stale.empty() && covers(T.valid, B) && T.same == words;
-    if (!again) fresh_copy(T);
+    const bool whole = g_same && T.g->w * T.g->h <= kSmall && T.zvalid.empty() && covers_all(b, looks, has_alt, T.g->w, T.g->h);
+    const bool repeatable = g_same && T.g->w * T.g->h <= kSmall && same_words(b, looks, words, whole);
+    bool again = repeatable && T.same_gen == T.g->id && T.same_seq == T.seq && (T.stale & T.pages).none() && covers(T.valid, B) && T.same == words;
+    bool keep = whole && repeatable && !again && g_keep_small && g_sink;  // take_kept, once the write-backs below are asked for
+    if (!again && !keep) fresh_copy(T);
     // 1. the textures the batch reads come from memory: whatever the card holds newer there goes back first, except a picture the shapes sample directly (above)
     Tm tm_wb(9);
     static std::vector<std::uint8_t> fed;
@@ -4381,9 +4648,9 @@ bool batch(const LiveBatch &given) {
     Rect copy_box;
     Rect need;
     Pg out_pages;
-    Tgt *const S = g_feedback && !g_eager ? pick_source(b, T, fed, copy_box, need, out_pages) : nullptr;
-    if (again && (S || g_eager)) again = false, fresh_copy(T);  // (it samples a picture of the card, whose changes the numbers do not tell)
-    Gen &G = *T.g;
+    if (paged.src) fed[0] = 1, need.add(paged.x, paged.y, paged.x + 63, paged.y + 31);
+    Tgt *const S = paged.src ? paged.src : g_feedback && !g_eager ? pick_source(b, T, fed, copy_box, need, out_pages) : nullptr;
+    if ((again || keep) && (S || g_eager)) again = keep = false, fresh_copy(T);  // (it samples a picture of the card, whose changes the numbers do not tell)
     if (!g_feedback || g_eager) {
         for (std::uint32_t i = 0; i < b.read_count; ++i) write_back(pages_bytes(b.reads[2 * i], b.reads[2 * i + 1]), LV.st.by_read);
     } else {
@@ -4422,30 +4689,72 @@ bool batch(const LiveBatch &given) {
         write_back(out_pages, LV.st.by_read, S);  // texels past the picture's edge come from memory
         if (!need.empty()) make_current(*S, need);  // the texels read inside the picture: loaded where never loaded or stale
     }
+    // what opaque sprites side by side at the start of the batch cover to the last pixel (`sheet`)
+    Rect over;
+    if (paged.src) {  // many small sprites: counted pixel by pixel
+        static std::bitset<64 * 32> seen;
+        seen.reset();
+        const Look &l = looks[0];
+        if (l.ok && !l.skip && !l.blend && !l.premul && !l.two_pass && !l.alpha_two && !has_alt[0] && l.mask == 15 && l.ztest == 0 && !(b.setups[7] & 7u && b.setups[0] & 64u))
+            for (std::uint32_t i = 0; i < b.prim_count; ++i) {
+                const std::uint32_t *r = b.prims + static_cast<std::size_t>(i) * kPrimWords;
+                for (std::uint32_t y = r[2] >> 16; y <= r[3] >> 16; ++y)
+                    for (std::uint32_t x = r[2] & 0xFFFFu; x <= (r[3] & 0xFFFFu); ++x) seen.set((y & 31u) * 64 + (x & 63u));
+            }
+        if (seen.all()) over.add(paged.x, paged.y, paged.x + 63, paged.y + 31);
+    } else if (S != &T) {
+        for (std::uint32_t i = 0; i < b.prim_count; ++i) {
+            const std::uint32_t *r = b.prims + static_cast<std::size_t>(i) * kPrimWords, *s = b.setups + static_cast<std::size_t>(r[0]) * kSetupWords;
+            const Look &l = looks[r[0]];
+            if ((r[1] & 3u) != 1 || !l.ok || l.skip || l.blend || l.premul || l.two_pass || l.alpha_two || has_alt[r[0]] || l.mask != 15 || l.ztest != 0 || (s[7] & 7u && s[0] & 64u)) break;
+            Rect box;
+            box.add(static_cast<int>(r[2] & 0xFFFFu), static_cast<int>(r[2] >> 16), static_cast<int>(r[3] & 0xFFFFu), static_cast<int>(r[3] >> 16));
+            const bool beside = over.empty() || (box.y0 == over.y0 && box.y1 == over.y1 && box.x0 == over.x1 + 1) || (box.x0 == over.x0 && box.x1 == over.x1 && box.y0 == over.y1 + 1);
+            if (box.empty() || !beside) break;
+            over = unite(over, box);
+        }
+        over = meet(over, B);
+    }
     // 2. the pages the batch writes: other pictures over the same memory are written back, then they are stale
     Pg Pc, Pz;
     pages_of(b.fbp, b.fbw, b.fpsm, B.x0, B.y0, B.x1, B.y1, Pc);
     if (need_z) pages_of(b.zbp, b.fbw, b.zpsm, B.x0, B.y0, B.x1, B.y1, Pz);
+    Pg gone;  // pages drawn over to the last pixel: what another picture holds there is not worth writing back (what this batch reads of it was seen to above)
+    if (T.fpsm == 0 && !over.empty())
+        for (int y = (over.y0 + 31) / 32; y * 32 + 31 <= over.y1; ++y)
+            for (int x = (over.x0 + 63) / 64; x * 64 + 63 <= over.x1; ++x) gone.set((T.fbp / 32 + static_cast<std::uint32_t>(x) + static_cast<std::uint32_t>(y) * T.fbw) & 511u);
     for (auto &up : LV.targets) {
         Tgt &U = *up;
         if (&U == &T) continue;
+        if ((U.dpages & gone).any()) {
+            U.dpages &= ~gone;
+            if (U.dpages.none()) U.drawn = Rect();
+        }
+        if ((U.zdpages & gone).any()) {
+            U.zdpages &= ~gone;
+            if (U.zdpages.none()) U.zdrawn = Rect();
+        }
         if ((U.dpages & Pc).any()) store_color(U, LV.st.by_overlap);
         if ((U.zdpages & Pc).any()) store_depth(U, LV.st.by_overlap);
         if (need_z) {
             if ((U.dpages & Pz).any()) store_color(U, LV.st.by_overlap);
             if ((U.zdpages & Pz).any()) store_depth(U, LV.st.by_overlap);
         }
-        if ((U.pages & Pc).any() || (zw && (U.pages & Pz).any())) U.stale = U.valid;
+        now_stale(U, zw ? Pc | Pz : Pc);
         if ((U.zpages & Pc).any() || (zw && (U.zpages & Pz).any())) U.zstale = U.zvalid;
     }
-    // 3. the colour picture is current where the batch draws; what one opaque sprite covers to the last pixel need not be loaded first
-    if (b.prim_count == 1 && (b.prims[1] & 3u) == 1 && S != &T) {
-        const Look &l = looks[b.prims[0]];
-        const std::uint32_t lo = b.prims[2], hi = b.prims[3];
-        const bool full = l.ok && !l.skip && !l.blend && !l.premul && !l.two_pass && !l.alpha_two && !has_alt[b.prims[0]] && l.mask == 15 && l.ztest == 0 && !(b.setups[7] & 7u && b.setups[0] & 64u)
-                          && static_cast<int>(lo & 0xFFFFu) == B.x0 && static_cast<int>(lo >> 16) == B.y0 && static_cast<int>(hi & 0xFFFFu) == B.x1 && static_cast<int>(hi >> 16) == B.y1;
-        if (full) drawn_over(T, B);
+    // 3. the colour picture is current where the batch draws; what is drawn over need not be loaded first
+    if (!over.empty()) {
+        grow_later(T, over);
+        drawn_over(T, over);
     }
+    if (keep) {
+        again = take_kept(T, words);
+        T.valid = Rect(), T.stale.reset();
+        drawn_over(T, B);  // (all of it)
+        if (again) T.same = words, T.same_gen = T.g->id;
+    }
+    Gen &G = *T.g;
     make_current(T, B);
     // 4. so is the depth picture, for the depth buffer this batch uses
     if (need_z) {
@@ -4491,6 +4800,7 @@ bool batch(const LiveBatch &given) {
                 continue;
             }
         if (w[0] & 2u) from_memory = true;  // (a picture too: its texels past the edge)
+        if (paged.src) from_memory = false, w[42] = static_cast<std::uint32_t>(paged.x) | (static_cast<std::uint32_t>(paged.y) << 16);
         w[41] = source[i] == 3 ? 3u : source[i];  // the shader reads this setup's texels from the picture bound as src_tex, and those past its edge from memory
     }
     const std::uint32_t run_first = static_cast<std::uint32_t>(LV.runs.size());
@@ -4558,13 +4868,13 @@ bool batch(const LiveBatch &given) {
         boxes[i].v[0] = static_cast<std::uint32_t>(cx0), boxes[i].v[1] = static_cast<std::uint32_t>(cy0), boxes[i].v[2] = static_cast<std::uint32_t>(cx1 - cx0 + 1), boxes[i].v[3] = static_cast<std::uint32_t>(cy1 - cy0 + 1);
     }
     // the checks started by draw() are taken over when every shape of the batch was told to it and no setup's scissor is empty on this picture (batch() would skip those shapes)
-    bool adopt = PRE.on && PRE.told == b.prim_count && b.setups != two_setups.data();
+    bool adopt = PRE.on && PRE.told == b.prim_count && b.setups != two_setups.data() && !paged.src;
     for (std::uint32_t i = 0; i < nset && adopt; ++i) adopt = boxes[i].ok;
     if (adopt) pre_close();
     std::size_t pre_at = 0;
     std::uint32_t last_set = ~0u;  // the setup of the shape before, while its run is open: the same setup is the same look and the same scissor
     Rect sheet;  // what the opaque sprites at the start of the batch cover, while they lie side by side (LOp::covers)
-    bool sheet_open = true, covers = false, covers_z = true;
+    bool sheet_open = !whole, covers = whole, covers_z = !whole;
     for (std::uint32_t i = 0; i < b.prim_count; ++i) {
         const std::uint32_t *r = b.prims + static_cast<std::size_t>(i) * kPrimWords;
         const Look &l = look_for(r);
@@ -4682,6 +4992,7 @@ bool batch(const LiveBatch &given) {
         if (S && S != &T) S->g->sampled = LV.serial;
         o.run_first = run_first;
         o.run_count = run_count;
+        o.rect[0] = static_cast<std::uint32_t>(B.x0), o.rect[1] = static_cast<std::uint32_t>(B.y0), o.rect[2] = static_cast<std::uint32_t>(B.x1 - B.x0 + 1), o.rect[3] = static_cast<std::uint32_t>(B.y1 - B.y0 + 1);
         o.covers = covers, o.covers_z = covers && covers_z;
         o.reads = static_cast<std::uint32_t>(g_draw_reads.size());
         o.read_count = from_memory ? b.read_count : 0;  // (the kept textures were read by their conversion)
@@ -4802,10 +5113,54 @@ void live_shape(int look, const std::uint32_t *setup, const std::uint32_t *rec, 
     feed_check(PRE.cur.run, PRE.buf, rec, g_check_chunk);
 }
 
+namespace live {
+// Layers added up from different pictures of the card in one batch (the glow: two pictures of half the size over the whole screen). A draw samples one picture; the others would
+// be written back and read from graphics memory texel by texel, so each layer becomes a batch of its own. Only for sprites whose setups differ in nothing but the texture's
+// address: batch() then takes every part when it takes the first.
+bool batch_by_source(const LiveBatch &b) {
+    static const bool on = os::env("PS2_GPU_HW_BY_SOURCE") != "0";
+    if (!on || b.setup_count < 2 || b.setup_count > 4 || !g_feedback || g_eager || g_indep_max != ~0u || (b.zte && b.zpsm != 0x31) || (b.fpsm != 0 && b.fpsm != 1)) return false;
+    const std::uint32_t *s0 = b.setups;
+    if (!(s0[0] & 2u) || s0[14] != 0) return false;
+    for (std::uint32_t i = 0; i < b.setup_count; ++i) {
+        const std::uint32_t *s = b.setups + static_cast<std::size_t>(i) * kSetupWords;
+        for (std::uint32_t w = 0; i && w < kSetupWords; ++w)
+            if (w != 12 && w != 25 && s[w] != s0[w]) return false;
+        if (i && s[12] == s0[12]) return false;
+        const auto holds = [&](const auto &t) { return t->g && !t->drawn.empty() && t->fbp == s[12] && t->fbw == s[13] && feed_format_ok(t->fpsm, s[14]); };
+        if (s[12] == b.fbp || std::none_of(LV.targets.begin(), LV.targets.end(), holds)) return false;
+    }
+    std::uint32_t last = 0;
+    for (std::uint32_t i = 0; i < b.prim_count; ++i) {  // one layer after the other
+        const std::uint32_t *r = b.prims + static_cast<std::size_t>(i) * kPrimWords;
+        if ((r[1] & 3u) != 1 || r[0] < last || r[0] >= b.setup_count) return false;
+        last = r[0];
+    }
+    static std::vector<std::uint32_t> prims;
+    for (std::uint32_t i = 0, first = 0; i < b.setup_count; ++i) {
+        std::uint32_t end = first;
+        while (end < b.prim_count && b.prims[static_cast<std::size_t>(end) * kPrimWords] == i) ++end;
+        if (end == first) continue;
+        prims.assign(b.prims + static_cast<std::size_t>(first) * kPrimWords, b.prims + static_cast<std::size_t>(end) * kPrimWords);
+        for (std::size_t k = 0; k < prims.size(); k += kPrimWords) prims[k] = 0;
+        LiveBatch part = b;
+        part.prims = prims.data(), part.prim_count = end - first;
+        part.setups = b.setups + static_cast<std::size_t>(i) * kSetupWords, part.setup_count = 1;
+        if (b.idents) part.idents = b.idents + i;
+        if (!batch(part)) {
+            if (first == 0) return false;
+            std::fprintf(stderr, "[hw-live] a layer of a batch was not taken\n");
+        }
+        first = end;
+    }
+    return true;
+}
+}  // namespace live
+
 bool live_batch(const LiveBatch &b) {
     if (!live::LV.on) return false;
     Tm tm(0);
-    if (live::batch(b)) return true;
+    if (live::batch_by_source(b) || live::batch(b)) return true;
     if (++live::LV.st.fallbacks <= 8 && b.setup_count) {
         char why[160];
         std::snprintf(why, sizeof why, "a whole batch was handed back: %u shapes, %u setups, box %d,%d-%d,%d, depth %s%s", b.prim_count, b.setup_count, b.minx, b.miny, b.maxx, b.maxy, b.zte ? "tested" : "off", b.zwrite ? " and written" : "");
@@ -4837,7 +5192,7 @@ void live_writer(std::uint64_t lo, std::uint64_t hi, std::uint64_t whole_lo, std
     }
     write_back(p, LV.st.by_writer);  // whole pictures: only the pages written here was slower on Mali (many small write-backs, each ending the render pass)
     for (auto &t : LV.targets) {
-        if ((t->pages & p).any()) t->stale = t->valid;
+        now_stale(*t, p);
         if ((t->zpages & p).any()) t->zstale = t->zvalid;
     }
 }
@@ -4861,13 +5216,10 @@ void live_painter(const LiveBatch &b) {
     if (b.zte) write_back(Pz, LV.st.by_painter);
     for (auto &up : LV.targets) {
         Tgt &t = *up;
-        if ((t.pages & Pc).any()) {
-            if (t.fbp == b.fbp && t.fbw == b.fbw && t.fpsm == b.fpsm) t.stale = unite(t.stale, B);
-            else t.stale = t.valid;
-        }
+        now_stale(t, Pc);
         if ((t.zpages & Pc).any()) t.zstale = t.zvalid;
         if (b.zwrite) {
-            if ((t.pages & Pz).any()) t.stale = t.valid;
+            now_stale(t, Pz);
             if ((t.zpages & Pz).any()) {
                 if (t.paired && t.zbp == b.zbp && t.zpsm == b.zpsm && t.fbw == b.fbw) t.zstale = unite(t.zstale, B);
                 else t.zstale = t.zvalid;
@@ -4894,7 +5246,7 @@ bool live_display(const LiveDisplay &d, const std::uint32_t *params, std::uint32
         ++LV.st.display_memory;
         if (g_log) {
             std::fprintf(stderr, "[hw-live] display from memory: fbp %u fbw %u psm %02X, %u x %u at %u,%u%s; targets:", d.fbp, d.fbw, d.psm, d.width, d.height, d.dbx, d.dby, d.halved ? " (field)" : "");
-            for (auto &up : LV.targets) std::fprintf(stderr, " [fbp %u fbw %u psm %02X valid %d,%d-%d,%d stale %d,%d-%d,%d]", up->fbp, up->fbw, up->fpsm, up->valid.x0, up->valid.y0, up->valid.x1, up->valid.y1, up->stale.x0, up->stale.y0, up->stale.x1, up->stale.y1);
+            for (auto &up : LV.targets) std::fprintf(stderr, " [fbp %u fbw %u psm %02X valid %d,%d-%d,%d stale %d pages]", up->fbp, up->fbw, up->fpsm, up->valid.x0, up->valid.y0, up->valid.x1, up->valid.y1, static_cast<int>(up->stale.count()));
             std::fprintf(stderr, "\n");
         }
         return false;
@@ -4918,6 +5270,8 @@ void live_state_loaded() {
     ++LV.st.state_drops;
     forget_textures();  // (their conversions may be among the ops dropped here)
     for (auto &t : LV.targets) retire(*t);
+    for (Kept &k : g_kept) k.g->kept = false, g_resting.push_back(std::move(k.g));  // (what draws them may be among the ops dropped here)
+    g_kept.clear();
     LV.targets.clear();
     LV.heights.clear();
     LV.ops.clear();
@@ -5059,6 +5413,23 @@ void stage_map(Stage &s) {
     wgpuBufferMapAsync(s.buf, WGPUMapMode_Write, 0, s.cap, cb);
 }
 
+// Waits for this buffer alone. A poll that waits (as it was; PS2_GPU_HW_STAGE_WAIT=all) waits until the card has done everything handed to it: it then stands still until the
+// next submit, and the processor and the card take turns instead of working side by side.
+void stage_wait(Stage &s) {
+    static const bool all = os::env("PS2_GPU_HW_STAGE_WAIT") == "all", log = os::env("PS2_GPU_HW_PASSES") == "1";
+    if (s.mapped || s.lost) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    wgpuDevicePoll(g_gpu.ctx->device, all, nullptr);
+    while (!s.mapped && !s.lost) {
+        if (!all) std::this_thread::sleep_for(std::chrono::microseconds(250));
+        wgpuDevicePoll(g_gpu.ctx->device, all, nullptr);
+    }
+    static double ms = 0;
+    static int n = 0;
+    ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (log && ++n % 20 == 0) std::fprintf(stderr, "[passes] waited %.1f ms for the staging buffers, 20 times\n", ms), ms = 0;
+}
+
 }  // namespace live
 
 // Writes the frame's vertices, setups and parameters into a staging buffer; false when the old queue writes have to do it.
@@ -5073,7 +5444,7 @@ bool stage_write(std::uint64_t vb, std::uint64_t sb, std::uint64_t pb) {
     const int i = g_stage_next;
     Stage &s = g_stage[i];
     if (s.buf && s.cap >= need) {
-        while (!s.mapped && !s.lost) wgpuDevicePoll(c.device, true, nullptr);  // the card is still reading it (three submits ago)
+        stage_wait(s);  // the card is still reading it (three submits ago)
         if (s.lost) return false;
     } else {
         if (s.buf) {
@@ -5125,6 +5496,24 @@ void sink_draws() {
     }
 }
 
+// A picture worked through in strips, each read from its own copy (the shadow) and drawn in place: the copies of all the strips go first and the draws become one pass. A copy may
+// go before a draw that writes none of what it copies and reads none of what it overwrites in the shadow (the draw's own copy box: the copies already in front are looked at).
+void copies_first() {
+    if (!g_sink) return;
+    const auto apart = [](const LOp &a, const LOp &b) { return a.rect[0] + a.rect[2] <= b.rect[0] || b.rect[0] + b.rect[2] <= a.rect[0] || a.rect[1] + a.rect[3] <= b.rect[1] || b.rect[1] + b.rect[3] <= a.rect[1]; };
+    for (std::size_t i = LV.cursor + 1; i < LV.ops.size(); ++i) {
+        const LOp x = LV.ops[i];
+        if (x.kind != LOp::Copy) continue;
+        std::size_t to = i;
+        for (std::size_t j = i; j-- > LV.cursor;) {
+            const LOp &d = LV.ops[j];
+            if (d.after != x.after || d.g != x.g || (d.kind != LOp::Draw && d.kind != LOp::Copy) || (d.kind == LOp::Draw && d.src != d.g) || !apart(d, x)) break;
+            if (d.kind == LOp::Draw) to = j;
+        }
+        if (to != i) std::rotate(LV.ops.begin() + static_cast<std::ptrdiff_t>(to), LV.ops.begin() + static_cast<std::ptrdiff_t>(i), LV.ops.begin() + static_cast<std::ptrdiff_t>(i) + 1);
+    }
+}
+
 // The clones and draws of small pictures go before the draws of other pictures at the same point of the command stream that have nothing to do with them.
 void small_first() {
     if (!g_sink) return;
@@ -5152,7 +5541,7 @@ void live_prepare() {
     using namespace live;
     Tm tm(5);
     sink_draws();
-    small_first();
+    small_first(), copies_first();
     Context &c = *g_gpu.ctx;
     const auto grow = [&](WGPUBuffer &buf, std::uint64_t &cap, std::uint64_t need, WGPUBufferUsage usage) {
         if (need <= cap && buf) return false;
@@ -5263,6 +5652,92 @@ WGPUBindGroup src_group_of(Gen &g, Gen &src) {
     return grp;
 }
 
+// PS2_GPU_HW_PASSES=1 (measuring aid): what every pass of the card's work takes on the chip, by the chip's own clock, summed by what it does and printed every 8 submits measured. Each
+// step gets a pass of its own, so the whole is a little slower than without. On a tile-based chip passes overlap: the numbers compare passes, their sum is not the picture's time.
+struct PassClock {
+    static constexpr std::uint32_t kMax = 512;
+    static bool on() {  // asked for at the first use: on Android the variables are set after the library's globals are made
+        static const bool yes = os::env("PS2_GPU_HW_PASSES") == "1";
+        return yes;
+    }
+    bool waiting = false;
+    WGPUQuerySet set = nullptr;
+    WGPUBuffer resolve = nullptr, read = nullptr;
+    std::vector<std::string> names, sent;
+    std::map<std::string, std::pair<double, int>> sum;
+    WGPUPassTimestampWrites writes = WGPU_PASS_TIMESTAMP_WRITES_INIT;
+    int submits = 0;
+    const WGPUPassTimestampWrites *time(std::string name) {
+        if (!on() || waiting || names.size() >= kMax) return nullptr;
+        Context &c = *g_gpu.ctx;
+        if (!set) {
+            WGPUQuerySetDescriptor qd = WGPU_QUERY_SET_DESCRIPTOR_INIT;
+            qd.type = WGPUQueryType_Timestamp, qd.count = kMax * 2;
+            set = wgpuDeviceCreateQuerySet(c.device, &qd);
+            resolve = make_buffer(c, kMax * 16, static_cast<WGPUBufferUsage>(WGPUBufferUsage_QueryResolve | WGPUBufferUsage_CopySrc));
+            read = make_buffer(c, kMax * 16, static_cast<WGPUBufferUsage>(WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst));
+        }
+        writes.querySet = set;
+        writes.beginningOfPassWriteIndex = static_cast<std::uint32_t>(names.size()) * 2, writes.endOfPassWriteIndex = writes.beginningOfPassWriteIndex + 1;
+        names.push_back(std::move(name));
+        return &writes;
+    }
+    void finish(WGPUCommandEncoder enc) {
+        if (names.empty() || waiting) return;
+        const std::uint32_t n = static_cast<std::uint32_t>(names.size());
+        wgpuCommandEncoderResolveQuerySet(enc, set, 0, n * 2, resolve, 0);
+        wgpuCommandEncoderCopyBufferToBuffer(enc, resolve, 0, read, 0, n * 16);
+        sent.swap(names), names.clear();
+        waiting = true;
+    }
+    void submitted() {
+        if (!waiting || sent.empty()) return;
+        WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+        cb.mode = WGPUCallbackMode_AllowProcessEvents;
+        cb.userdata1 = this;
+        cb.callback = [](WGPUMapAsyncStatus status, WGPUStringView, void *self, void *) {
+            PassClock &p = *static_cast<PassClock *>(self);
+            if (status == WGPUMapAsyncStatus_Success) {
+                const auto *t = static_cast<const std::uint64_t *>(wgpuBufferGetConstMappedRange(p.read, 0, p.asked * 16));
+                const double period = wgpuQueueGetTimestampPeriod(g_gpu.ctx->queue) * 1e-6;
+                for (std::size_t i = 0; t && i < p.asked; ++i)
+                    if (t[2 * i + 1] > t[2 * i]) p.sum[p.done[i]].first += static_cast<double>(t[2 * i + 1] - t[2 * i]) * period, ++p.sum[p.done[i]].second;
+                std::uint64_t first = ~0ull, last = 0;  // the time between passes, charged to the pass that waited; and from the first pass to the last
+                for (std::size_t i = 0; t && i < p.asked; ++i) {
+                    if (t[2 * i + 1] <= t[2 * i]) continue;
+                    if (last && t[2 * i] > last) p.sum["(gap before) " + p.done[i]].first += static_cast<double>(t[2 * i] - last) * period, ++p.sum["(gap before) " + p.done[i]].second;
+                    first = std::min(first, t[2 * i]), last = std::max(last, t[2 * i + 1]);
+                }
+                if (last > first) p.sum["(first to last)"].first += static_cast<double>(last - first) * period, ++p.sum["(first to last)"].second;
+                static const bool list = os::env("PS2_GPU_HW_PASSES_LIST") == "1";
+                for (std::size_t i = 0; list && t && i < p.asked; ++i)
+                    std::fprintf(stderr, "[passlist] %d %8.3f %8.3f %s\n", p.submits, static_cast<double>(t[2 * i] - first) * period, static_cast<double>(t[2 * i + 1] - first) * period, p.done[i].c_str());
+                wgpuBufferUnmap(p.read);
+            }
+            if (++p.submits % 8 == 0) {
+                for (const auto &[name, v] : p.sum) std::fprintf(stderr, "[passes] %7.2f ms %5.1f times  %s\n", v.first / 8.0, v.second / 8.0, name.c_str());
+                std::fprintf(stderr, "[passes] ----\n");
+                p.sum.clear();
+            }
+            p.waiting = false;
+        };
+        done.swap(sent), sent.clear();
+        asked = done.size();
+        wgpuBufferMapAsync(read, WGPUMapMode_Read, 0, asked * 16, cb);
+    }
+    std::vector<std::string> done;
+    std::size_t asked = 0;
+} g_clock;
+std::string pass_name(const char *what, const Gen *g, const Gen *src) {
+    if (!g_clock.on()) return std::string();
+    const auto name = [](const Gen *p) {
+        for (auto &t : LV.targets)
+            if (t->g.get() == p) return std::to_string(t->fbp) + "/" + std::to_string(t->fpsm);
+        return std::string(p && p->w * p->h <= kSmall ? "small" : p ? "old" : "-");
+    };
+    return std::string(what) + " " + name(g) + (src ? " from " + name(src) : std::string());
+}
+
 // Is op k drawn in the render pass that `op` opened? (All the ops between the two are.)
 bool joins(std::size_t k, const LOp &op) { return g_merge_passes && k < LV.ops.size() && LV.ops[k].kind == LOp::Draw && LV.ops[k].g == op.g && LV.ops[k].after == op.after; }
 
@@ -5312,8 +5787,12 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
     Tm tm(6);
     Context &c = *g_gpu.ctx;
     WGPUComputePassEncoder cp = pass;
+    const LOp *timed = nullptr;  // (PS2_GPU_HW_PASSES)
     const auto open = [&] {
-        if (!cp) cp = memlog::begin_compute(enc, nullptr);
+        if (cp) return;
+        WGPUComputePassDescriptor cd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+        if (g_clock.on() && timed) cd.timestampWrites = g_clock.time(pass_name(timed->kind == LOp::Load ? "load" : timed->kind == LOp::Store ? "store" : timed->kind == LOp::StoreZ ? "store z" : timed->kind == LOp::Decode ? "decode" : "display", timed->g, nullptr));
+        cp = memlog::begin_compute(enc, &cd);
     };
     const auto close = [&] {
         if (cp) {
@@ -5322,7 +5801,7 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
             cp = nullptr;
         }
     };
-    if (!g_share_pass) close();
+    if (!g_share_pass || g_clock.on()) close();
     if (g_stage_copy) {  // the frame's data from the staging buffer, before the first of the card's passes that reads it (a copy cannot be inside a pass)
         close();
         WGPUBuffer from = g_stage[g_stage_now].buf;
@@ -5333,6 +5812,7 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
     }
     while (LV.cursor < LV.ops.size() && LV.ops[LV.cursor].after <= upto) {
         const LOp &op = LV.ops[LV.cursor++];
+        if (g_clock.on()) close(), timed = &op;
         static const std::string leave_out = os::env("PS2_GPU_HW_SKIP");  // a measuring aid (wrong picture): the kinds of work left out, by the letters of watch_word
         if (!leave_out.empty() && leave_out.find("LSZlDPCcT"[op.kind]) != std::string::npos) continue;
         if (!leave_out.empty() && op.kind == LOp::Draw && op.src && op.src->w * op.src->h > kSmall && leave_out.find('x') != std::string::npos) continue;  // x: the full-screen copies
@@ -5438,6 +5918,8 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
             rd.colorAttachmentCount = 1;
             rd.colorAttachments = &color;
             rd.depthStencilAttachment = &depth;
+            if (g_clock.on()) rd.timestampWrites = g_clock.time(pass_name(deep ? "draw with depth" : "draw", &g, op.src));
+            const std::uint64_t general0 = g_general_draws, late0 = g_late_draws;
             WGPURenderPassEncoder rp = memlog::begin_render(enc, &rd);
             ++g_passes, ++g_pass_draws;
             wgpuRenderPassEncoderSetVertexBuffer(rp, 0, LV.vbuf, 0, WGPU_WHOLE_SIZE);
@@ -5506,6 +5988,7 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
             }
             break;
             }
+            if (rd.timestampWrites && g_general_draws != general0) g_clock.names.back() += " (" + std::to_string(g_general_draws - general0) + " by the general program, " + std::to_string(g_late_draws - late0) + " waiting for theirs)";
             wgpuRenderPassEncoderEnd(rp);
             wgpuRenderPassEncoderRelease(rp);
             break;
@@ -5513,6 +5996,7 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
         }
     }
     if (!g_share_pass) close();
+    if (g_clock.on() && upto == ~0u) close(), g_clock.finish(enc);
     return cp;
 }
 
@@ -5563,10 +6047,23 @@ void watch_word() {
     std::fprintf(stderr, "[hw-watch] submit %llu serial %llu word %08x ops%s\n", static_cast<unsigned long long>(submits), static_cast<unsigned long long>(live::LV.serial), v, ops.c_str());
 }
 
+std::array<std::atomic<std::uint64_t>, 13> g_counts{};
+std::array<std::uint64_t, 13> live_counts() {
+    std::array<std::uint64_t, 13> out;
+    for (std::size_t i = 0; i < out.size(); ++i) out[i] = g_counts[i].load(std::memory_order_relaxed);
+    return out;
+}
+
 void live_submitted() {
     using namespace live;
     if (!LV.on) return;
+    {
+        const Stats &s = LV.st;
+        const std::uint64_t now[] = {s.draws, g_passes, s.painter_batches, s.painter_shapes, s.stores, s.store_px, s.store_zs, s.by_read, s.loads, s.load_px, s.copy_px, g_tex_made, g_waited_routes};
+        for (std::size_t i = 0; i < g_counts.size(); ++i) g_counts[i].store(now[i], std::memory_order_relaxed);
+    }
     Tm tm(7);
+    g_clock.submitted();
     watch_word();
     if (g_log) {  // what comes before each draw (PS2_GPU_HW_LOG=1): the previous op's kind, and for a draw whether it is on the same picture and at the same point
         for (std::size_t i = 1; i < LV.ops.size(); ++i) {
@@ -5638,7 +6135,8 @@ void live_stats() {
                  static_cast<unsigned long long>(g_checked_shapes), static_cast<unsigned long long>(g_checked_cuts), static_cast<unsigned long long>(g_cut_hash), static_cast<unsigned long long>(g_heavy_batches), static_cast<unsigned long long>(g_heavy_shapes), g_indep_max);
     if (g_time) std::fprintf(stderr, "[hw-live] independence: %.1f ms of processor time\n", static_cast<double>(g_check_ns) / 1e6);
     if (!g_check_paint)
-        std::fprintf(stderr, "[hw-live] small pictures not drawn again: %llu\n", static_cast<unsigned long long>(g_same_skipped));
+        std::fprintf(stderr, "[hw-live] small pictures not drawn again: %llu; kept ones: %llu taken, %llu made\n", static_cast<unsigned long long>(g_same_skipped), static_cast<unsigned long long>(g_kept_taken),
+                     static_cast<unsigned long long>(g_kept_made));
         std::fprintf(stderr, "[hw-live] independence by pairs: %llu with common boxes, %llu that meet, %llu compared by pixel (%llu pixels)\n", static_cast<unsigned long long>(g_pairs), static_cast<unsigned long long>(g_pairs_met),
                      static_cast<unsigned long long>(g_pairs_px), static_cast<unsigned long long>(g_pairs_pixels));
     if (const std::string path = os::env("PS2_GPU_HW_PAL_DUMP"); !path.empty() && !pal::wseq.empty()) {  // debugging aid: the record as 4 MB of bytes (alpha where known, 0xFF + 256 words...) for a comparison with PS2_DUMP_VRAM_RAW
@@ -5809,6 +6307,7 @@ bool live_rescale(Context &ctx) {
     live_state_loaded();
     live_submitted();  // lets go of what the last submits still held
     drop_idle_depths();
+    drop_kept();
     g_spare.clear();
     if (g_pipe_worker) g_pipe_worker->forget();
     for (auto &kv : g_gpu.pipelines)
@@ -5866,6 +6365,7 @@ bool live_init(Context &ctx) {
     g_merge_passes = os::env("PS2_GPU_HW_MERGE") != "0";
     g_sink = os::env("PS2_GPU_HW_SINK") != "0";
     g_same = os::env("PS2_GPU_HW_SAME") != "0";
+    g_keep_small = os::env("PS2_GPU_HW_KEEP") != "0";
     g_keep = os::env("PS2_GPU_HW_TEXTURES") != "0";
     g_check_chunk = g_pool ? 1024u : 0u;  // chunks only pay when helpers can take them at once (PS2_HW_CHECK_CHUNK=<shapes>, 0: one chunk per run)
     if (const std::string t = os::env("PS2_HW_CHECK_CHUNK"); !t.empty()) g_check_chunk = static_cast<std::uint32_t>(std::atoi(t.c_str()));
@@ -5952,6 +6452,7 @@ bool live_pending() { return false; }
 bool live_before(std::uint32_t) { return false; }
 void live_prepare() {}
 WGPUComputePassEncoder live_encode(WGPUCommandEncoder, std::uint32_t, WGPUComputePassEncoder pass) { return pass; }
+std::array<std::uint64_t, 13> live_counts() { return {}; }
 void live_submitted() {}
 void live_stats() {}
 std::uint64_t live_clock() { return 0; }

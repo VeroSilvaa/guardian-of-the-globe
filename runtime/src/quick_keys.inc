@@ -682,7 +682,7 @@ void save() {
 // states/gargalos/<name>.state and its card copy: one for each place, written when the place begins, so a test starts at that moment
 // (--load-state, with --memcard of a copy of the .ps2). Apart from the quick saves, so F8 and their pruning never touch them; the
 // recording of the run goes on as it was. About 50 MB each with the card copy: the newest kKeepSlow stay.
-constexpr std::size_t kKeepSlow = 10;
+constexpr std::size_t kKeepSlow = 60;  // (a whole level played for its list: about 3.5 GB at most)
 std::mutex g_slow_lock;
 std::string g_slow_name;  // the one asked for (g_slow_lock)
 
@@ -1357,13 +1357,20 @@ std::string quick_newest_state() {
 
 std::string recording_name() { return quick::g_rec.file ? os::utf8(quick::g_rec.path.filename()) + " " + quick::g_rec.recorded : std::string(); }
 void keep_recording() { quick::g_keep_recording = true; }
-void quick_slow_save(const std::string &name) {
-    static const bool off = os::env("PS2_SLOW_STATES") == "0";
-    if (off || lan::playing()) return;  // (each stops the game for 0.2 s, for all players)
+bool quick_slow_save(const std::string &name) {
+    // Each stops the game for 0.15 to 0.2 s, in LAN for all players, and writes some 65 MB. On a phone that alone made most of the long frames of a
+    // play (12 states in 9 minutes on a Galaxy A15), so there they are only written when asked for; the recording leads back to the place.
+#ifdef __ANDROID__
+    static const bool on = os::env("PS2_SLOW_STATES") == "1";
+#else
+    static const bool on = os::env("PS2_SLOW_STATES") != "0";
+#endif
+    if (!on || lan::playing()) return false;
     {
         const std::lock_guard<std::mutex> hold(quick::g_slow_lock);
         quick::g_slow_name = name;
     }
     if (quick::g_requests.fetch_or(quick::kSlow) == 0) quick::g_asked_at.store(quick::now_ms());
+    return true;
 }
 std::string quick_folder(const char *kind) { return os::utf8(quick::base_dir() / kind); }

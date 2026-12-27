@@ -690,6 +690,10 @@ game_menu::Place game_menu::place() {
     for (std::uint32_t a = kLevelName; name.size() < 31; ++a) {
         const char c = static_cast<char>(ld8(a));
         if (!c) break;
+        if (c == ' ') {  // "12_99 L4_SanFrancisco": the name is the last word
+            name.clear();
+            continue;
+        }
         if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '-') return p;  // something else is there: no level is loaded
         name += c;
     }
@@ -700,6 +704,15 @@ game_menu::Place game_menu::place() {
     const std::uint32_t globals = ld32(kGlobals);
     if (globals < 0x100000 || globals >= kRamSize - 0x3000) return p;
     for (const std::uint32_t id : kPlayers) p.players += ld32(globals + 0x1004 + 4 * (id - 0x7000)) != 0;
+    for (int i = 0; i < 2; ++i) {  // (the table of objects: object() of coop3.cpp)
+        const std::uint32_t handle = ld32(globals + 0x1004 + 4 * (kPlayers[i] - 0x7000));
+        const std::uint32_t entry = globals + 8 * (handle & 511);
+        if (!handle || entry < 0x100000 || entry >= kRamSize - 16 || ld32(entry) != handle) continue;
+        const std::uint32_t body = ld32(entry + 4);
+        if (body < 0x100000 || body >= kRamSize - 0x400) continue;
+        for (std::uint32_t k = 0; k < 3; ++k) p.at[i][k] = std::bit_cast<float>(ld32(body + 0x50 + 4 * k));
+        p.form[i] = ld32(body + 0x1E8);
+    }
     return p;
 }
 

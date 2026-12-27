@@ -34,6 +34,8 @@ void restart();
 struct Place {
     char level[32] = {};  // the name the game gives it, "L2_MesaVerde"; empty in the menus and on the map
     int players = 0;      // in the level now, the third one of coop3.cpp included
+    float at[2][3] = {};  // where players 1 and 2 stand: x, y, z (0 when out)
+    unsigned form[2] = {};  // the script each one's body runs: another one for Ben and for each alien
 };
 Place place();
 bool art_ready();          // the game has drawn a menu, so its fonts and menu pictures are in memory
