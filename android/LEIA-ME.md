@@ -94,7 +94,7 @@ Isto gera a versão limpa, sem depuração. Para usar `depurar` ou `perfil`, com
 
 ### Versões
 - **1.0.0**: 1 ou 2 jogadores no mesmo aparelho, menu em português, traçado pela GPU, limite de FPS e troca de resolução com o jogo aberto. Testada no Samsung A15 em 2x.
-- **1.1.0**: LAN para 2 jogadores, um em cada aparelho. Testada entre dois emuladores e entre um celular e o emulador. O medidor mostra também o som.
+- **1.1.0**: LAN para 2 jogadores, um em cada aparelho. Testada entre o Galaxy A15 e o Redmi Note 12S (em 1x, 60 fps estáveis), entre celular e PC e entre dois emuladores. O medidor mostra também o som.
 - Próximas atualizações: LAN com Windows e coop com 3 jogadores.
 
 ## 7. LAN: 2 jogadores
