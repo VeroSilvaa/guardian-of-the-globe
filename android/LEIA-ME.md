@@ -96,6 +96,7 @@ Isto gera a versão limpa, sem depuração. Para usar `depurar` ou `perfil`, com
 - **1.0.0**: 1 ou 2 jogadores no mesmo aparelho, menu em português, traçado pela GPU, limite de FPS e troca de resolução com o jogo aberto. Testada no Samsung A15 em 2x.
 - **1.1.0**: LAN para 2 jogadores, um em cada aparelho. Testada entre o Galaxy A15 e o Redmi Note 12S (em 1x, 60 fps estáveis), entre celular e PC e entre dois emuladores. O medidor mostra também o som.
 - **1.1.1**: aviso ao abrir quando sai uma versão nova no GitHub; LAN com o Windows 1.1.1 (o mesmo código). Não conecta com as 1.1.0. O código do jogo ganhou as correções do coop de 3 feitas no Windows; esta versão não foi compilada nem testada em um aparelho antes de publicar.
+- **1.1.2**: o mesmo código do Windows 1.1.1 com as correções de 01/01/2027; conecta em LAN com ele. Os dois lados precisam da mesma pasta `generated/`: uma tradução feita em outro PC pode dar outro número de LAN.
 - Próximas atualizações: LAN com 3 jogadores.
 
 ## 7. LAN: 2 jogadores

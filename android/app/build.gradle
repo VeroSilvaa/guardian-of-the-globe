@@ -24,7 +24,7 @@ android {
         minSdk option('minApi', '29').toInteger()
         targetSdk 35
         versionCode((System.currentTimeMillis() / 60000L) as int)   // cresce a cada compilacao: "Atualizar" instala o maior
-        versionName option('versao', '1.1.1')   // a mesma da tag android-v... no GitHub: Releases.java compara as duas
+        versionName option('versao', '1.1.2')   // a mesma da tag android-v... no GitHub: Releases.java compara as duas
         buildConfigField 'String', 'JOGO', "\"${game}\""
         buildConfigField 'String', 'PROGRAMA', "\"${boot}\""
         buildConfigField 'boolean', 'TESTES', option('testes', 'false')   // le B10/teste.txt (Trials.java); fora das versoes normais

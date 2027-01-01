@@ -81,7 +81,7 @@ Testes no PC: `python3 scripts/lan/teste.py` (rede) e `scripts/lan/sincronia.py`
 
 ## Windows com Android (27/12/2026)
 
-**1.1.1:** o Windows 1.1.1 e o Android 1.1.1 saem do mesmo código e só conectam entre si; com as 1.1.0 não.
+**Windows 1.1.1 e Android 1.1.2:** saem do mesmo código e da mesma tradução (`generated/`) e conectam entre si; com as 1.1.0 não. O que vale é o número do LAN (`cmake/lan_build_id.cmake`), não o da versão.
 
 O Windows 1.1.0 sai do mesmo código do Android 1.1.0 e joga com ele. As unidades traduzidas são idênticas nos dois (só muda quais programas VU vêm compilados), e o número da versão também.
 

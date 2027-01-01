@@ -46,7 +46,7 @@ Para trazer de volta: mande o link do fork e o nome do branch.
 Ao abrir, o `Ben 10.exe` pergunta ao GitHub (ate 3 s) qual e o commit mais novo do fork, lido do `atualizar.ini` ao lado dele (`repositorio`, `branch`, `versao`, `projeto`, `pular`), que o `compilar.ps1` escreve. Versao nova: janela com **Atualizar** e **Pular** (`host/update_win.cpp`). Pular grava `pular = <commit>` e nao pergunta mais por ele. Atualizar roda `scripts/windows/atualizar.ps1`: com git, `git pull --ff-only` (para se houver mudancas locais); sem git, baixa o zip do branch e copia por cima, sem tocar em `game`, `games`, `generated`, `Saves`, `dist`, `build`, `tools`, `third_party`. Depois compila e abre o jogo. O programa compilado tem codigo do jogo, por isso nada compilado e baixado. `PS2_UPDATE=0` desliga a pergunta.
 
 ## LAN
-`Ben 10 - LAN.cmd`, que o `compilar.ps1` cria na pasta pronta: 2 jogadores, em dois PCs ou em um PC e um celular Android (mesma versão, 1.1.1). Veja `docs/LAN-2-jogadores.md`.
+`Ben 10 - LAN.cmd`, que o `compilar.ps1` cria na pasta pronta: 2 jogadores, em dois PCs ou em um PC e um celular Android (APK 1.1.2, do mesmo código). Veja `docs/LAN-2-jogadores.md`.
 
 ## Regras
 - `generated/`, `games/`, `game/`, `dist/`, `Saves/`, a ISO e o `.exe` compilado contêm o jogo: nunca vão para o git nem são publicados.
