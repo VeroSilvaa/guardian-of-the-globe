@@ -13,4 +13,7 @@
     <string name="nao_instalou">A atualiza\u00e7\u00e3o n\u00e3o foi instalada.</string>
     <string name="lan">Jogo em LAN</string>
     <string name="lan_espera">O outro jogador espera por voc\u00ea</string>
+    <string name="versao_publicada">Saiu a vers\u00e3o %1$s no GitHub.\nInstalada: %2$s\n\nCompile o APK novo com a sua ISO e ponha na pasta %3$s: o app oferece a atualiza\u00e7\u00e3o.</string>
+    <string name="ver_pagina">Ver p\u00e1gina</string>
+    <string name="jogar">Jogar</string>
 </resources>

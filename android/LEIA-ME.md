@@ -48,7 +48,7 @@ O app não tem tela inicial: o ícone abre o jogo.
 - **More Settings**: fica em Options, abaixo de Subtitles, e no menu de pausa. O botão MENU da tela abre o mesmo menu, com idioma (inglês ou português), tela cheia, imagem, controles na tela, medidor e botões do controle.
 - **Idioma**: troca no menu principal, entre LAN e Options, ou em More Settings. Vale para menus, dicas, falas e legendas; as vozes continuam em inglês. O que faltar na tabela (`runtime/src/game_text_pt.inc`) sai no registro como `[text] no Portuguese for`.
 - **Dois jogadores**: ligue dois controles; na fase, o segundo aperta Start para entrar.
-- **Versão nova**: ponha o APK novo na pasta `B10`. Ao abrir, o app avisa e deixa pular ou atualizar.
+- **Versão nova**: ponha o APK novo na pasta `B10`. Ao abrir, o app avisa e deixa pular ou atualizar. Desde a 1.1.1, ele também pergunta ao GitHub (no máximo a cada 6 horas, sem atrasar o jogo) se saiu uma versão Android nova e avisa na vez seguinte que abrir, com o link da página. Nada é baixado: compile o APK com a sua ISO.
 - **Tela cheia**: estica a imagem 4:3 até preencher a tela.
 - **LAN**: item do menu principal, em desenvolvimento.
 - **Controle**: com um controle ligado ao aparelho, os botões da tela somem sozinhos e voltam quando ele é desligado. Nele, Select + Start abre o More Settings. O emulador não enxerga o controle do PC; `gotg.sh controle` faz a ponte.
@@ -95,6 +95,7 @@ Isto gera a versão limpa, sem depuração. Para usar `depurar` ou `perfil`, com
 ### Versões
 - **1.0.0**: 1 ou 2 jogadores no mesmo aparelho, menu em português, traçado pela GPU, limite de FPS e troca de resolução com o jogo aberto. Testada no Samsung A15 em 2x.
 - **1.1.0**: LAN para 2 jogadores, um em cada aparelho. Testada entre o Galaxy A15 e o Redmi Note 12S (em 1x, 60 fps estáveis), entre celular e PC e entre dois emuladores. O medidor mostra também o som.
+- **1.1.1** (em preparo): aviso ao abrir quando sai uma versão nova no GitHub.
 - Próximas atualizações: LAN com Windows e coop com 3 jogadores.
 
 ## 7. LAN: 2 jogadores

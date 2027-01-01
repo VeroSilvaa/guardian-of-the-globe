@@ -20,12 +20,14 @@ import java.io.File;
 public class StartActivity extends Activity {
     private AlertDialog dialog;
     private boolean asked, skipped;  // skipped: o aviso de versao nova ja apareceu desta vez
+    private boolean told;  // o aviso de versao publicada no GitHub ja foi respondido desta vez
 
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         asked = state != null && state.getBoolean("asked");
         skipped = state != null && state.getBoolean("skipped");
+        told = state != null && state.getBoolean("told");
     }
 
     @Override
@@ -33,6 +35,7 @@ public class StartActivity extends Activity {
         super.onSaveInstanceState(out);
         out.putBoolean("asked", asked);
         out.putBoolean("skipped", skipped);
+        out.putBoolean("told", told);
     }
 
     @Override
@@ -62,6 +65,11 @@ public class StartActivity extends Activity {
             startActivity(new Intent(this, UpdateActivity.class));  // a volta passa por onResume
             return;
         }
+        String published = told || skipped ? null : Releases.newer(this);
+        if (published != null) {
+            tell(published);
+            return;
+        }
         if (Options.iso(this) == null) {
             String other = Options.otherDisc();
             String text = other == null ? getString(R.string.sem_iso, Options.FOLDER, folder.getPath())
@@ -70,8 +78,35 @@ public class StartActivity extends Activity {
             return;
         }
         if (BuildConfig.TESTES && Trials.next(this)) return;
+        Releases.ask(this);
         startActivity(new Intent(this, GameActivity.class));
         finish();
+    }
+
+    /** Saiu uma versao nova no GitHub: Ver abre a pagina, Pular nao avisa mais dela, Jogar deixa para a proxima vez. */
+    private void tell(String version) {
+        dialog = new AlertDialog.Builder(this).setTitle(R.string.app_name).setMessage(getString(R.string.versao_publicada, version, BuildConfig.VERSION_NAME, Options.FOLDER))
+                .setCancelable(false)
+                .setPositiveButton(R.string.jogar, (d, w) -> answered())
+                .setNeutralButton(R.string.pular, (d, w) -> {
+                    Releases.skip(this, version);
+                    answered();
+                })
+                .setNegativeButton(R.string.ver_pagina, (d, w) -> {
+                    dialog = null;
+                    told = true;
+                    try {
+                        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(Releases.page(version))));  // a volta passa por onResume
+                    } catch (ActivityNotFoundException e) {
+                        check();
+                    }
+                }).show();
+    }
+
+    private void answered() {
+        dialog = null;
+        told = true;
+        check();
     }
 
     private void show(String text, int action, Runnable run) {
