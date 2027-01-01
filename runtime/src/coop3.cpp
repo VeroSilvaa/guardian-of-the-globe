@@ -909,6 +909,13 @@ constexpr std::uint32_t kPartnerStub = kStubs + 4 * 31, kBlastStub = kStubs + 4 
 constexpr UnitInfo kUnit = {0, 132, stub, kEntries};
 constexpr ModuleInfo kModule = {"coop3", kStubs, 132, nullptr, 0, &kUnit, 1};
 
+// The question before a move's buttons, "if the number is not 0, on the right": the number is in another register in each character's script
+// (r89 is only Ben's), the jump over the left side's two calls is always 0x98. And as it is once changed, "if it is 1".
+bool move_side(std::uint32_t at) {
+    const std::uint32_t w = ld32(at);
+    return ld32(at + 4) == 0x98 && ((w & 0xFFFF00FF) == 0xD1FF0000 || (w & 0xFFFF00FF) == 0xD0FF0001);
+}
+
 bool matches(std::uint32_t at, const std::uint32_t *words, std::size_t count) {
     for (std::size_t i = 0; i < count; ++i)
         if (ld32(at + 4 * static_cast<std::uint32_t>(i)) != words[i]) return false;
@@ -978,10 +985,10 @@ bool patch_character(std::uint32_t at) {
     }
     // the move's buttons: "if the number is not 0, on the right" (x 85): if it is 1, like the panel
     for (std::uint32_t a = at - kCharacter; a < at; a += 4) {
-        if (ld32(a) != 0xD1FF8900 || ld32(a + 4) > 0x200) continue;
+        if (!move_side(a)) continue;
         bool keys = false;
         for (std::uint32_t b = a + 8; b < a + 0x60 && !keys; b += 4) keys = ld32(b) == kComboKeysStub;
-        if (keys) st32(a, 0xD0FF8901);
+        if (keys) st32(a, 0xD0FF0001 | (ld32(a) & 0xFF00));
     }
     return true;
 }
@@ -1338,10 +1345,10 @@ void look_for_scripts(std::uint32_t join, std::uint32_t pause) {
         static const bool card_switch = std::getenv("PS2_COOP3_CARD_SWITCH") != nullptr;
         if (w == kCardChanged && !card_switch && (ld32(at - 4) >> 25) == 0x40) st32(at, kCardStub);
         if (w == kCardSum && !card_switch && (ld32(at - 4) >> 25) == 0x40) st32(at, kCardSumStub);
-        if (w == kComboKeys && move_text && (ld32(at - 4) >> 25) == 0x40)
+        if ((w == kComboKeys || w == kComboKeysStub) && move_text && (ld32(at - 4) >> 25) == 0x40)  // the stub: a state of 1.1.1, with only Ben's side right
             for (std::uint32_t a = at - 0xA0; a < at; a += 4)
-                if ((ld32(a) == 0xD1FF8900 || ld32(a) == 0xD0FF8901) && ld32(a + 4) < 0x200) {
-                    st32(a, 0xD0FF8901);
+                if (move_side(a)) {
+                    st32(a, 0xD0FF0001 | (ld32(a) & 0xFF00));
                     st32(at, kComboKeysStub);
                     break;
                 }
