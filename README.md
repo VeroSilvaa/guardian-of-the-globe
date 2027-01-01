@@ -6,11 +6,11 @@ Native PC recompilation tooling for **Ben 10: Protector of Earth** (PS2). You br
 
 > Unofficial fan project. Not affiliated with, endorsed by or connected to the owners of Ben 10 or the game. **No game files, disc images or game code are included or ever uploaded.** You need your own legally obtained copy of the game.
 
-## Versão para Windows deste fork (1.1.0)
+## Versão para Windows deste fork (1.1.1)
 
 - Abre direto no jogo, em português ou inglês, sem launcher.
-- **LAN para 2 jogadores:** dois PCs, ou um PC e um celular Android com a versão 1.1.0 ou mais nova, pelo item **LAN** do menu do jogo, sem digitar IP. [Como jogar em LAN](docs/LAN-2-jogadores.md).
-- **3 jogadores no mesmo PC:** ainda com erros conhecidos, em correção.
+- **LAN para 2 jogadores:** dois PCs, ou um PC e um celular Android com a versão 1.1.1, pelo item **LAN** do menu do jogo, sem digitar IP. [Como jogar em LAN](docs/LAN-2-jogadores.md).
+- **3 jogadores no mesmo PC:** cada um entra com Start no seu controle. Quem aperta Start primeiro é o jogador 2, o seguinte é o 3. Não vale em LAN.
 - **Atualizações:** ao abrir, o jogo avisa quando há versão nova.
 - Como compilar com a sua ISO: [docs/FORK-WINDOWS.md](docs/FORK-WINDOWS.md).
 

@@ -81,7 +81,9 @@ Testes no PC: `python3 scripts/lan/teste.py` (rede) e `scripts/lan/sincronia.py`
 
 ## Windows com Android (27/12/2026)
 
-O Windows 1.1.0 sai do mesmo código do Android 1.1.0 e joga com ele e com a 1.1.1, que só muda o aplicativo. As unidades traduzidas são idênticas nos dois (só muda quais programas VU vêm compilados), e o número da versão também.
+**1.1.1:** o Windows 1.1.1 e o Android 1.1.1 saem do mesmo código e só conectam entre si; com as 1.1.0 não.
+
+O Windows 1.1.0 sai do mesmo código do Android 1.1.0 e joga com ele. As unidades traduzidas são idênticas nos dois (só muda quais programas VU vêm compilados), e o número da versão também.
 
 - As versões 1.0.0 do Windows usam o número antigo (do próprio arquivo) e são recusadas com "As versões do jogo são diferentes".
 - **Qualquer mudança em `runtime/` ou no código traduzido muda o número:** é preciso recompilar os dois lados. Mudanças em `host/`, `android/` e nos scripts não mudam.

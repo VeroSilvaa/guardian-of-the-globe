@@ -36,6 +36,8 @@ constexpr std::uint32_t kPause = kFree + 0xB00;     // the pause menu's addition
 constexpr std::uint32_t kButton = kFree + 0xE00;    // its line "Drop Player Three"
 constexpr std::uint32_t kLeave = 0x1C4DA159, kSend = 0x16C660, kAlive = 0x16FF88;
 constexpr std::uint32_t kHold = 0x85839BF7;
+// A scene's messages to the players, always to each of them: held (2) and let go (3), and what goes with it. They must reach 2 and 3 alike.
+constexpr bool scene_message(std::uint32_t what) { return what == kHold || what == 0x6F3C2BDF || what == 0x776FF74C || what == 0x945DA9E5; }
 constexpr std::uint32_t kHidePanels = 0xD4A91EC4, kShowPanels = 0xD491FEC9;  // the messages that hide the players' panels (a talk) and bring them back  // the message that holds a player in a scene (2) and lets it go (3)
 constexpr std::uint32_t kSendStub = 0xC1000 + 4 * 21;  // kStubs + 4 * 21: through it, a hold to player 2 also holds player 3  // the message that ends a character, the calls that send one and ask for one
 constexpr std::uint32_t kBack = kFree + 0xEC0;     // what the script that makes the players does a while after player 3 fell
@@ -47,7 +49,7 @@ constexpr std::uint32_t kVariables = 0x1004;        // variable 0x7000 in that b
 constexpr std::uint32_t kThird = 0x73FC;            // a variable no script uses: player 3
 constexpr std::uint32_t kThirdData = 0x73FD;        // another: what player 3 keeps from one character to the next (0x7047 and 0x7048 for the others)
 constexpr std::uint32_t kDataKind = 0x781814, kDataHash = 0x3F61B67A;  // what those are made of
-constexpr std::uint32_t kPauseThird = 0x73FE;       // player 3 for the pause: only half a second after it came in (its Start that joined paused too)
+constexpr std::uint32_t kPauseThird = 0x73FE;       // player 3 for the pause (frame): not yet when it came into a level by itself
 constexpr std::uint32_t kSecondHere = 0x73FA;       // what other scripts take for player 2: player 3 when 2 is not playing
 constexpr std::uint32_t kSecondFar = 0x73F9;        // for the camera, which keeps two in the picture: of the two farthest apart, the second
 constexpr std::uint32_t kFirstFar = 0x73F7;         // and the first (the camera's reads of player 1)
@@ -70,6 +72,7 @@ constexpr std::uint32_t kGround = 0x166200;        // gives a character what is 
 constexpr std::uint32_t kEvent = kFree + 0x3000;    // the boss's event for one player (patch_event), up to kFree + 0x4000
 constexpr std::uint32_t kRing = kFree + 0x2000;     // the green ring: a copy of the red one
 constexpr std::uint32_t kRings[] = {kRing, kFree + 0x5000};  // two of them, by the model each was made from (at +4); kRingSize + 0x20 each
+constexpr std::uint32_t kLastRing = kFree + 0x4F3C;  // the one given last
 constexpr std::uint32_t kRingSize = 0xB60, kShadowName = 0x64616853, kRingsName = 0x676E6972;  // "Shad", "ring"
 constexpr float kPanelDown = 316.0f;                // from the top panel's place to the third one's
 
@@ -86,7 +89,7 @@ Pad g_pad;
 constexpr unsigned kNoLevel = 300;  // a fall and the way back take under 2 seconds; without the level's scripts each frame counts for five
 struct Search {
     std::uint32_t loop = 0, join = 0, pause = 0, at = 0x100000, level_at = 0x800000;
-    unsigned rings_made = 0, next_ring = 0, absent = kNoLevel;  // frames without player 1's character
+    unsigned rings_made = 0, absent = kNoLevel;  // frames without player 1's character
 };
 Search g_search;
 std::uint32_t g_characters[8] = {};  // where each character's script reads its player's data
@@ -124,6 +127,8 @@ bool third_down() {
 std::uint32_t variable(std::uint32_t id);
 std::uint32_t object(std::uint32_t handle);
 unsigned g_auto_start = 0;  // frames left of Start pressed for player 3 by itself: it was in the last level, and comes into the next one
+unsigned g_start_ago = 1000;   // frames since player 3 held Start: the pause, which reads a list the level makes again, opened by itself after a fall
+bool g_came_alone = false;      // that Start has just brought it in
 std::uint32_t g_auto_from = 0;  // player 3's handle when that began: a new one (it is made) ends it at once, before a second Start pauses the game
 std::uint32_t variable(std::uint32_t id);
 std::uint32_t object(std::uint32_t handle);
@@ -131,9 +136,10 @@ std::uint32_t object(std::uint32_t handle);
 void take_pad() {
     const std::uint32_t before = ld32(kPad);
     std::uint32_t held = g_pad.connected ? static_cast<std::uint32_t>((g_pad.buttons & 0xFFu) << 8 | g_pad.buttons >> 8) : 0u;  // in the game's order of the two bytes
-    if (g_auto_start && (ld32(variable(kThird)) != g_auto_from || object(ld32(variable(kThird))))) g_auto_start = 0;
+    if (g_auto_start && (ld32(variable(kThird)) != g_auto_from || object(ld32(variable(kThird))))) g_auto_start = 0, g_came_alone = true;
     if (g_auto_start && g_pad.connected) held |= (--g_auto_start % 90) >= 80 ? 0x0800u : 0u;  // 10 frames in each 1.5 s, until it is in (a second Start would pause)
     if (third_down()) held &= ~0x0800u;  // no Start while down
+    g_start_ago = held & 0x0800u ? 0 : std::min(g_start_ago + 1, 1000u);
     st32(kPad, held);
     st32(kPad + 4, held & ~before);
     st32(kPad + 8, before & ~held);
@@ -165,37 +171,55 @@ std::uint32_t object(std::uint32_t handle);
 std::uint32_t g_lists_fixed = 0;
 // The panels are hidden (a talk, a scene: "hide" went to player 1, "show" not yet), and to which player 3 that was told. A player 3 who comes in
 // meanwhile (Start in a talk, back after a fall) is told too, from its controller's read (third_pad).
-// The game's list of pictures on the screen (0x179410 makes one): the first at +4104, each one's previous at +0, next at +4, its owner at +8.
-// The first is drawn last, over the others, and a new one goes first: player 3's panel, made after the talk boxes, came out over them.
-// Each frame its pictures go just before player 1's (drawn right after them), where a talk box made later still covers them.
-constexpr std::uint32_t kPictures = 0x270000 - 1440;
-void panel_under_talks(std::uint32_t own3, std::uint32_t own1) {
+// The game's list of pictures on the screen (0x179410 makes one): the first at +4104, each one's next at +4, its owner at +8, its kind at +0x10 and, for
+// a flat one (kFlat), what is drawn of it at +0x14. Those are in a list of their own, in the order they were made: +0x50 the one under it, +0x54 the one
+// over it, +0x58 the list (the lowest, the highest). Player 3's panel, at the bottom, is made again in each change, over the box of a talk that was there:
+// while a talk is shown, what of the panel is over the box goes right under it (players 1 and 2 have theirs at the top, away from it).
+constexpr std::uint32_t kPictures = 0x270000 - 1440, kFlat = 0x2363E8;
+constexpr std::uint32_t kTalkLine = 0x266840;  // the line of a talk being shown, 0 with none
+void panel_under_talks(std::uint32_t own1, std::uint32_t own2, std::uint32_t own3) {
     static const bool off = std::getenv("PS2_COOP3_PANEL_FRONT") != nullptr;
-    if (off || !own3 || !own1) return;
-    auto valid = [](std::uint32_t a) { return a >= 0x100000 && a < kRamSize - 16; };
-    std::uint32_t anchor = ld32(kPictures + 4104);
-    int n = 0;
-    while (valid(anchor) && ld32(anchor + 8) != own1 && n++ < 600) anchor = ld32(anchor + 4);
-    if (!valid(anchor) || ld32(anchor + 8) != own1) return;
+    if (off || !own3 || !ld32(kTalkLine)) return;
+    const auto valid = [](std::uint32_t a) { return a >= 0x100000 && a < kRamSize - 0x100 && !(a & 3); };
+    std::array<std::uint32_t, 64> mine{};
+    std::size_t count = 0;
+    std::uint32_t boxes[16], list = 0;
+    std::size_t others = 0;
     std::uint32_t at = ld32(kPictures + 4104);
-    n = 0;
-    while (valid(at) && at != anchor && n++ < 600) {
-        const std::uint32_t next = ld32(at + 4);
-        if (ld32(at + 8) == own3) {  // out of its place, then in before the anchor
-            const std::uint32_t prev = ld32(at);
-            if (prev) st32(prev + 4, next); else st32(kPictures + 4104, next);
-            if (next) st32(next, prev);
-            const std::uint32_t before = ld32(anchor);
-            st32(at, before);
-            st32(at + 4, anchor);
-            if (before) st32(before + 4, at); else st32(kPictures + 4104, at);
-            st32(anchor, at);
+    for (int n = 0; valid(at) && n < 1000; ++n, at = ld32(at + 4)) {
+        const std::uint32_t owner = ld32(at + 8), drawn = ld32(at + 0x14);
+        if (ld32(at + 0x10) != kFlat || !valid(drawn)) continue;
+        if (owner == own3) {
+            if (count < mine.size()) mine[count++] = drawn;
+            list = ld32(drawn + 0x58);
+        } else if (owner != own1 && owner != own2 && others < std::size(boxes)) {
+            const float y = real(ld32(drawn + 8)) / 16.0f - 2048.0f;  // the box: in the lower part of the screen, and not transparent
+            if (y > 60.0f && y < 224.0f && ld32(drawn + 0xC0) >> 24) boxes[others++] = drawn;
         }
-        at = next;
+    }
+    if (!count || !others || !valid(list)) return;
+    const auto own = [&](std::uint32_t d) { return std::find(mine.begin(), mine.begin() + count, d) != mine.begin() + count; };
+    std::uint32_t lowest = 0;  // the lowest part of the box, from the top of the list down; and what of the panel is over it, in that order
+    std::array<std::uint32_t, 64> over{};
+    std::size_t moves = 0, before = 0;
+    std::uint32_t d = ld32(list + 4);
+    for (int n = 0; valid(d) && n < 1000; ++n, d = ld32(d + 0x50)) {
+        if (own(d) && moves < over.size()) over[moves++] = d;
+        else if (std::find(boxes, boxes + others, d) != boxes + others) lowest = d, before = moves;
+    }
+    if (!lowest || d) return;  // (the list ends with 0: anything else is no such list)
+    std::uint32_t place = lowest;
+    for (std::size_t i = 0; i < before; ++i) {
+        const std::uint32_t node = over[i], under = ld32(node + 0x50), above = ld32(node + 0x54);
+        st32(above ? above + 0x50 : list + 4, under);
+        st32(under ? under + 0x54 : list, above);
+        const std::uint32_t next = ld32(place + 0x50);
+        st32(node + 0x50, next), st32(node + 0x54, place), st32(place + 0x50, node);
+        st32(next ? next + 0x54 : list, node);
+        place = node;
     }
 }
-constexpr std::uint32_t kTalkLine = 0x266840;  // the line of a talk being shown, 0 with none
-constexpr std::uint32_t kTalkTo = kFree + 0x4F20;  // the player 3 whose panel a talk hid (in the game's memory: a saved state keeps it)
+constexpr std::uint32_t kTalkTo = kFree + 0x4F20;  // the player 3 whose panel a talk hid (older versions; a saved state keeps it)
 // PS2_COOP3_NO_PANELS=1: player 3's panel stays when player 1's is hidden. How many hides player 1 has (its panel shows at 0), the player 3 hidden with it
 bool panels_to_three() {
     static const bool on = !std::getenv("PS2_COOP3_NO_PANELS");
@@ -320,28 +344,16 @@ void talk_panel(Cpu &c, std::uint32_t depth) {
             if (std::getenv("PS2_COOP3_TRACE")) std::fprintf(stderr, "[coop3] player 3 came in while the panels were hidden: its panel hidden too\n");
         }
     }
-    // A talk on the screen (the line it shows at 0x266840; the game draws it under the panels): player 1's and 2's are at the top, out of its way,
-    // player 3's at the bottom is hidden while it lasts.
-    static const bool talk_on = !std::getenv("PS2_COOP3_PANEL_IN_TALKS");
-    if (talk_on) {
-        const bool talk = ld32(kTalkLine) != 0;
-        static unsigned dbg = 0;
-        static const bool trace_talk = std::getenv("PS2_COOP3_TRACE_TALK") != nullptr;
-        if (trace_talk && dbg++ % 30 == 0) std::fprintf(stderr, "[coop3] talk line %X, three %X, hidden %X\n", ld32(kTalkLine), ld32(variable(kThird)), ld32(kTalkTo));
-        const std::uint32_t three = ld32(variable(kThird));
-        std::uint32_t to = 0, what = 0;
-        if (talk && three && object(three) && three != ld32(kTalkTo)) to = three, what = kHidePanels;
-        else if (!talk && ld32(kTalkTo)) to = object(ld32(kTalkTo)) ? ld32(kTalkTo) : 0, what = kShowPanels, st32(kTalkTo, 0);
-        if (to) {
-            if (what == kHidePanels) st32(kTalkTo, three);
-            const auto r4 = c.r[4], r5 = c.r[5], r6 = c.r[6], r31 = c.r[31];
-            st32(kMessage, to), st32(kMessage + 4, what), st32(kMessage + 8, 0), st32(kMessage + 12, 0);
-            c.r[5].w[0] = kMessage, c.r[6].w[0] = kMessage;
-            call(c, kSend, depth + 1);
-            if (c.pc & kUnwind) return;
-            c.r[4] = r4, c.r[5] = r5, c.r[6] = r6, c.r[31] = r31;
-            if (std::getenv("PS2_COOP3_TRACE")) std::fprintf(stderr, "[coop3] a talk %s: player 3's panel %s\n", what == kHidePanels ? "begins" : "ends", what == kHidePanels ? "hidden" : "back");
-        }
+    // (a state saved by the version that hid the panel in a talk: back)
+    if (const std::uint32_t to = ld32(kTalkTo)) {
+        st32(kTalkTo, 0);
+        if (!object(to)) return;
+        const auto r4 = c.r[4], r5 = c.r[5], r6 = c.r[6], r31 = c.r[31];
+        st32(kMessage, to), st32(kMessage + 4, kShowPanels), st32(kMessage + 8, 0), st32(kMessage + 12, 0);
+        c.r[5].w[0] = kMessage, c.r[6].w[0] = kMessage;
+        call(c, kSend, depth + 1);
+        if (c.pc & kUnwind) return;
+        c.r[4] = r4, c.r[5] = r5, c.r[6] = r6, c.r[31] = r31;
     }
 }
 
@@ -403,8 +415,9 @@ void ground(Cpu &c) {
         if (ld32(r + 4) == model) slot = r;
     unsigned &made = g_search.rings_made;  // the copies are made again once each run: a saved state may hold ones made in another way
     if (!slot || !(made & 1u << (slot == kRings[1]))) {
-        unsigned &next = g_search.next_ring;
-        if (!slot) slot = kRings[next++ % std::size(kRings)];
+        // An empty place, or the one not handed out last: that one may still be drawn. Which one it was is in the game's memory, so that a loaded state
+        // knows it too (the ring of Heatblast was written over the one being drawn, and the game stood still for good).
+        if (!slot) slot = !ld32(kRings[0] + 4) ? kRings[0] : !ld32(kRings[1] + 4) || ld32(kLastRing) != kRings[1] ? kRings[1] : kRings[0];
         made |= 1u << (slot == kRings[1]);
         for (std::uint32_t i = 0; i < kRingSize; i += 4) {
             std::uint32_t w = ld32(model + i);
@@ -417,6 +430,7 @@ void ground(Cpu &c) {
         st32(slot, slot + 0x20);
         st32(slot + 4, model);
     }
+    st32(kLastRing, slot);
     st32(c.r[5].w[0], slot);
 }
 
@@ -435,6 +449,62 @@ float away(std::uint32_t a, std::uint32_t b) {
         sum += d * d;
     }
     return sum;
+}
+
+// The joint blast: an alien who presses the special near a partner who has just pressed it too (its [F04F] is not 0) does it with that one, and both watches pay.
+// The script knew one partner for each: player 2 for player 1, player 1 for anyone else, so 2 and 3 never did it together, and 1 and 3 only in one
+// order. Now it is the nearest one who waits for it. The two are kept until it is over, as each asks for its partner again during the blast.
+constexpr std::uint32_t kPair = kFree + 0x4F40;  // the two characters and the frames left
+constexpr std::uint32_t kPairFrames = 300;
+
+// What a character shows to the others, [F...]: each script lists them (the number, the register, how many), as the game's own 0x186D70 reads it.
+std::uint32_t shown(std::uint32_t obj, std::uint32_t what) {
+    const std::uint32_t script = ld32(obj + 0x1E8), regs = ld32(obj + kFrame);
+    if (script < 0x100000 || script >= kRamSize - 0x40 || regs < 0x100000 || regs >= kRamSize - 0x1000) return 0;
+    const std::uint32_t count = ld32(script + 0x1C) >> 16, list = ld32(script + 0x20);
+    if (list < 0x100000 || list >= kRamSize - 8 * count) return 0;
+    for (std::uint32_t i = 0; i < count; ++i)
+        if (ld32(list + 8 * i) == what) return ld32(regs + 4 * (ld32(list + 8 * i + 4) & 0x3FF));
+    return 0;
+}
+
+// Where a character keeps "held by a scene": the register is another one in each script, and is read in the part that takes the messages (at +0xC of
+// the script): if (the message is 2) rX = 1, then r = [701D].
+std::uint32_t hold_mark(std::uint32_t obj) {
+    const std::uint32_t script = ld32(obj + 0x1E8), regs = ld32(obj + kFrame);
+    if (script < 0x100000 || script >= kRamSize - 0x40 || regs < 0x100000 || regs >= kRamSize - 0x1000) return 0;
+    const std::uint32_t from = ld32(script + 0xC);
+    if (from < 0x100000 || from >= kRamSize - 0x840 || (from & 3)) return 0;
+    for (std::uint32_t at = from; at < from + 0x800; at += 4)
+        if ((ld32(at) & 0xFFFF00FF) == 0xD1FF0002 && ld32(at + 4) == 0x60 && (ld32(at + 8) & 0xFF00FFFF) == 0x3200FF01 && (ld32(at + 16) & 0xFF00FFFF) == 0x4200701D)
+            return regs + 4 * (ld32(at + 8) >> 16 & 0xFF);
+    return 0;
+}
+
+std::uint32_t partner(std::uint32_t asks) {
+    if (ld32(kPair + 8))
+        for (std::uint32_t i = 0; i < 8; i += 4)
+            if (object(ld32(kPair + i)) == asks && object(ld32(kPair + 4 - i))) return ld32(kPair + 4 - i);
+    return ld32(asks + kFrame) && ld32(ld32(asks + kFrame)) == 0 ? ld32(variable(kSecondHere)) : ld32(variable(0x7043));
+}
+
+std::uint32_t blast_partner(std::uint32_t asks) {
+    constexpr float kReach = 3.5f * 3.5f;  // the script's own limit
+    std::uint32_t self = 0, pick = 0;
+    float best = kReach;
+    for (const std::uint32_t id : {0x7043u, 0x7044u, kThird}) {
+        const std::uint32_t handle = ld32(variable(id)), obj = object(handle);
+        if (!obj) continue;
+        if (obj == asks) {
+            self = handle;
+            continue;
+        }
+        if (!shown(obj, 0x04F)) continue;
+        if (const float d = away(asks, obj); d < best) best = d, pick = handle;
+    }
+    if (!self || !pick) return partner(asks);
+    st32(kPair, self), st32(kPair + 4, pick), st32(kPair + 8, kPairFrames);
+    return pick;
 }
 
 // PS2_COOP3_TARGETS=1: which of players 2 and 3 each character that measures distances picks, written to the log now and then (nothing changes in the game)
@@ -482,6 +552,28 @@ void choose_second(std::uint32_t asks) {
 constexpr std::uint32_t kAbsent = 30, kSettleFrames = 8;
 constexpr float kBesideFar = 36.0f;  // squared distance from player 1 that counts as far
 
+// The place is kept in many copies (the object's own, its body for the collisions, what is drawn): every one that holds the same x and z, bit for bit,
+// gets the new place, but none inside player 1 or the other partner, who may stand on the very same spot. A level may put the player at a place like
+// 0, -2, numbers found all over the memory (the scripts, the program's own data: writing there stopped the game at Mount Rushmore): a copy also has
+// about the same height (its middle is up to 3 over its feet), and at round numbers only the memory of the objects is looked through.
+int move_body(std::uint32_t obj, std::uint32_t ref, std::uint32_t other, const std::uint32_t (&to)[3]) {
+    const std::uint32_t x = ld32(obj + kPlace), z = ld32(obj + kPlace + 8);
+    const float y = real(ld32(obj + kPlace + 4));
+    const auto round = [](std::uint32_t w) { return real(w) * 2.0f == std::floor(real(w) * 2.0f); };
+    const bool common = round(x) && round(z);
+    int moved = 0;
+    for (std::uint32_t p = 0x280000; p + 12 <= kRamSize; p += 4) {
+        if (ld32(p) != x || ld32(p + 8) != z) continue;
+        if ((p >= ref && p < ref + 0x800) || (other && p >= other && p < other + 0x800)) continue;
+        const float h = real(ld32(p + 4));
+        if (!(h > y - 1.0f && h < y + 3.0f)) continue;
+        if (common && ((h == 0.0f && y != 0.0f) || p < 0x500000 || (p >= 0x540000 && p < 0x1300000) || (p >= 0x1A00000 && p < 0x1B80000) || p >= 0x1F90000)) continue;
+        st32(p, to[0]), st32(p + 4, to[1]), st32(p + 8, to[2]);
+        ++moved;
+    }
+    return moved;
+}
+
 void place_new(std::uint32_t one, std::uint32_t obj, int slot) {
     static const bool off = os::env("PS2_COOP3_SPAWN") == "0";
     const std::uint32_t at = kSpawn + 12 * static_cast<std::uint32_t>(slot);
@@ -513,17 +605,7 @@ void place_new(std::uint32_t one, std::uint32_t obj, int slot) {
             (void)gy;
             const float ux = dx / length, uz = dz / length, back = slot == 0 ? 1.5f : 2.5f;
             const std::uint32_t to[3] = {word(px + back * ux), ld32(one + kPlace + 4), word(pz + back * uz)};
-            // The place is kept in many copies (the object's own, its body for the collisions, what is drawn): every one that holds the same x and z,
-            // bit for bit, gets the new place, but none inside player 1 or the other partner, who may stand on the very same spot.
-            const std::uint32_t x = ld32(obj + kPlace), z = ld32(obj + kPlace + 8);
-            const std::uint32_t other = ld32(kSpawn + 12 * static_cast<std::uint32_t>(1 - slot));
-            int moved = 0;
-            for (std::uint32_t p = 0x100000; p + 12 <= kRamSize; p += 4) {
-                if (ld32(p) != x || ld32(p + 8) != z) continue;
-                if ((p >= one && p < one + 0x800) || (other && p >= other && p < other + 0x800)) continue;
-                st32(p, to[0]), st32(p + 4, to[1]), st32(p + 8, to[2]);
-                ++moved;
-            }
+            const int moved = move_body(obj, one, ld32(kSpawn + 12 * static_cast<std::uint32_t>(1 - slot)), to);
             if (std::getenv("PS2_COOP3_TRACE")) std::fprintf(stderr, "[coop3] player %d put near player 1 (%d copies of its place)\n", slot + 2, moved);
         } else if (std::getenv("PS2_COOP3_TRACE")) {
             std::fprintf(stderr, "[coop3] player %d left where the game put it (player 1 %.1f higher)\n", slot + 2, py - gy);
@@ -557,7 +639,7 @@ float lowest_stood(float now) {
     return low;
 }
 
-// Also player 2 or 3 far under the others (20 or more) for 3 s, moving or not: under the level, where the camera showed only the blue sky.
+// Also player 2 or 3 far under the others (24 or more: the refinery has a floor 20.7 under its deck, with a ladder) for 3 s, moving or not: under the level, where the camera showed only the blue sky.
 void rescue(std::uint32_t ref, std::uint32_t obj, std::uint32_t other, int slot) {
     static const bool off = os::env("PS2_COOP3_RESCUE") == "0";
     static std::uint32_t last_objs[2] = {}, stucks[2] = {}, deeps[2] = {};
@@ -573,20 +655,13 @@ void rescue(std::uint32_t ref, std::uint32_t obj, std::uint32_t other, int slot)
     stuck = still && pushed && y < ry - 2.0f ? stuck + 1 : 0;
     // a player's body in play (the object table's marks); in a scene the game takes them off and puts the players where it likes (under the ground too)
     const auto in_play = [](std::uint32_t o) { return (ld32(o + 0xC) & 0x800) && (ld32(o + 0x10) & 0x200); };
-    deep = y < ry - 20.0f && y < lowest_stood(ry) - 8.0f && in_play(obj) && in_play(ref) ? deep + 1 : 0;
+    deep = y < ry - 24.0f && y < lowest_stood(ry) - 8.0f && in_play(obj) && in_play(ref) ? deep + 1 : 0;
     if (stuck < 90 && deep < 180) return;
     stuck = deep = 0;
     const float px = real(ld32(ref + kPlace)), pz = real(ld32(ref + kPlace + 8));
     const float dx = x - px, dz = z - pz, length = std::max(std::sqrt(dx * dx + dz * dz), 0.001f);
     const std::uint32_t to[3] = {word(px + 1.5f * dx / length), ld32(ref + kPlace + 4), word(pz + 1.5f * dz / length)};
-    const std::uint32_t ox = ld32(obj + kPlace), oz = ld32(obj + kPlace + 8);
-    int moved = 0;
-    for (std::uint32_t p = 0x100000; p + 12 <= kRamSize; p += 4) {
-        if (ld32(p) != ox || ld32(p + 8) != oz) continue;
-        if ((p >= ref && p < ref + 0x800) || (other && p >= other && p < other + 0x800)) continue;
-        st32(p, to[0]), st32(p + 4, to[1]), st32(p + 8, to[2]);
-        ++moved;
-    }
+    const int moved = move_body(obj, ref, other, to);
     std::fprintf(stderr, "[coop3] player %d was under the ground (%.1f, the others at %.1f): put beside them (%d copies of its place)\n", slot + 2, y, ry, moved);
 }
 
@@ -675,6 +750,12 @@ void stub(Cpu &c, std::uint32_t entry, std::uint32_t depth) {
     if (entry == 30) {  // "was the card switched?" (0x184AE8 answers in [r5]): no. Going back to a quick save leaves the card with newer saves,
         st32(c.r[5].w[0], 0);  // which the game took for another card ("switched! Press X") and stopped there, the game's own saving left off
         c.budget -= 10;
+        c.pc = c.r[31].w[0];
+        return;
+    }
+    if (entry == 32 || entry == 33) {  // a character's partner: in the joint blast, and the one it may begin it with
+        st32(c.r[5].w[0], entry == 32 ? partner(c.r[4].w[0]) : blast_partner(c.r[4].w[0]));
+        c.budget -= 40;
         c.pc = c.r[31].w[0];
         return;
     }
@@ -782,7 +863,7 @@ void stub(Cpu &c, std::uint32_t entry, std::uint32_t depth) {
             c.r[4] = r4, c.r[5] = r5, c.r[6] = r6, c.r[31] = r31;
             return call(c, kSend, depth + 1);
         }
-        if (what == kHold && three && object(three) && to && to != three && (to == two || (to == one && !(two && object(two))))) {
+        if (scene_message(what) && three && object(three) && to && to != three && (to == two || (to == one && !(two && object(two))))) {
             const auto r4 = c.r[4], r5 = c.r[5], r6 = c.r[6], r31 = c.r[31];
             st32(a, three);
             call(c, kSend, depth + 1);
@@ -818,14 +899,15 @@ void stub(Cpu &c, std::uint32_t entry, std::uint32_t depth) {
     call(c, entry == 12 ? kSprite : kMoveSprite, depth + 1);
 }
 
-constexpr std::uint16_t kEntries[31] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31};
+constexpr std::uint16_t kEntries[33] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33};
 constexpr std::uint32_t kCardChanged = 0x184AE8, kCardStub = kStubs + 4 * 29;
 constexpr std::uint32_t kCardSum = 0x184AD8, kCardSumStub = kStubs + 4 * 30;  // the card's checksum, which the game compares with [7063], the one of its last save  // "the card was switched": never, the emulated card is never taken out
 constexpr std::uint32_t kComboKeysStub = kStubs + 4 * 22, kMakeStub = kStubs + 4 * 23;  // player 3's move texts, under its own panel
 constexpr std::uint32_t kDataStub = kStubs + 4 * 10, kSpriteStub = kStubs + 4 * 11, kMoveStub = kStubs + 4 * 12, kGroundStub = kStubs + 4 * 13, kLookStub = kStubs + 4 * 14, kFellStub = kStubs + 4 * 15;
 constexpr std::uint32_t kAlsoStub = kStubs + 4 * 16, kThirdHereStub = kStubs + 4 * 17, kBarStub = kStubs + 4 * 18, kMeasureStub = kStubs + 4 * 19, kRumbleStub = kStubs + 4 * 20;
-constexpr UnitInfo kUnit = {0, 124, stub, kEntries};
-constexpr ModuleInfo kModule = {"coop3", kStubs, 124, nullptr, 0, &kUnit, 1};
+constexpr std::uint32_t kPartnerStub = kStubs + 4 * 31, kBlastStub = kStubs + 4 * 32;
+constexpr UnitInfo kUnit = {0, 132, stub, kEntries};
+constexpr ModuleInfo kModule = {"coop3", kStubs, 132, nullptr, 0, &kUnit, 1};
 
 bool matches(std::uint32_t at, const std::uint32_t *words, std::size_t count) {
     for (std::size_t i = 0; i < count; ++i)
@@ -1281,6 +1363,20 @@ void look_for_scripts(std::uint32_t join, std::uint32_t pause) {
         if (w == 0x0A11FF08 && ld32(at + 4) == 0x5D120100 && ld32(at + 8) == 0x43480000 && ld32(at + 20) == 0x0A13FF03 && ld32(at + 24) == 0x80FF1100 &&
             ld32(at + 28) == kMoveSprite && !std::getenv("PS2_COOP3_NO_BAR"))
             st32(at + 28, kBarStub);
+        // a character's partner: rX = [7043], is it there, ry = [106D] (me), ...: the whole choice is made in stub 31
+        if ((w & 0xFF00FFFF) == 0x42007043 && ld32(at + 12) == kAlive && (ld32(at + 20) & 0xFF00FFFF) == 0x4200106D && ld32(at + 32) == kAlive &&
+            ld32(at + 36) == 0x82000202 && ld32(at + 40) >> 24 == 0xC9 && ld32(at + 56) == 0x88FFFFFF) {
+            st32(at + 12, kPartnerStub);
+            st32(at + 16, 0x88FFFFFF);
+            continue;
+        }
+        // and the question before a joint blast: rX = partner (a call, then r6B = r20), is it there, does it wait ([F04F]), is it near
+        if ((w & 0xFF00FFFF) == 0x4200F04F && ld32(at - 40) == 0x7E000000 && ld32(at - 32) == 0x82010002 && ld32(at - 28) >> 24 == 0x0A &&
+            ld32(at - 24) == 0x82010100 && ld32(at - 16) == kAlive) {
+            const std::uint32_t reg = ld32(at - 28) >> 16 & 0xFF;
+            Writer{at - 40}.put({0x82010100, 0x81000000 | reg << 16 | reg << 8, kBlastStub, 0x82010000});
+            continue;
+        }
         // the camera's read of player 1: the first of the two farthest apart (frame); player 2's read there is the second (kSecondFar, below)
         if ((w & 0xFF00FFFF) == 0x42007043 && !std::getenv("PS2_COOP3_CAMERA_OLD")) {
             if ((join && at >= join - 0x800 && at < join + 0x600) || (pause && at >= pause - 0x400 && at < pause + 0x4000)) continue;
@@ -1294,6 +1390,7 @@ void look_for_scripts(std::uint32_t join, std::uint32_t pause) {
         if ((w & 0xFF00FFFF) == (0x42000000u | kSecondNear)) {
             bool panels = false;
             for (std::uint32_t a = at + 4; a < at + 0x24 && !panels; a += 4) panels = ld32(a) == kHidePanels || ld32(a) == kShowPanels;
+            for (std::uint32_t a = at + 4; a < at + 0x18 && !panels; a += 4) panels = scene_message(ld32(a)) && ld32(a - 4) >> 24 >= 0x5A && ld32(a - 4) >> 24 <= 0x7D;
             if (!panels) continue;
             st32(at, (w & 0xFFFF0000) | 0x7044);
             continue;
@@ -1325,6 +1422,19 @@ void look_for_scripts(std::uint32_t join, std::uint32_t pause) {
         if (panels && !character) {
             for (std::uint32_t a = at + 8; a < at + 0x30; a += 4)
                 if (ld32(a) == kSend && ld32(a - 4) >> 25 == 0x40) {
+                    st32(a, kSendStub);
+                    break;
+                }
+            st32(at, (w & 0xFFFF0000) | kSecondHere);
+            continue;
+        }
+        // a scene that holds the players, or lets them go: to player 2 itself and through stub 22 to player 3. It went to the nearer of the two: the
+        // one who was nearer when the scene began stayed held when the other was nearer at its end.
+        bool scene = false;
+        for (std::uint32_t a = at + 4; a < at + 0x18 && !scene; a += 4) scene = scene_message(ld32(a)) && ld32(a - 4) >> 24 >= 0x5A && ld32(a - 4) >> 24 <= 0x7D;
+        if (scene && !character) {
+            for (std::uint32_t a = at + 8; a < at + 0x30; a += 4)
+                if ((ld32(a) == kSend || ld32(a) == kSendStub) && ld32(a - 4) >> 25 == 0x40) {
                     st32(a, kSendStub);
                     break;
                 }
@@ -1387,25 +1497,32 @@ static void keep_players() {
     // Who was in the level goes on into the next one. The map's choice of the next place starts it with the one whose controller chose
     // (pressed[0]: player 1, any other: player 2 alone, [7053]), and player 3 waits for Start: players 1 and 2 are made as they were
     // ([7053]: 1, 2 or 3, also when player 3 chose), and player 3 who was there is given Start. In the game's memory (kFree+0x4F2C: who, +0x4F30: frames with
-    // nobody), so that a quick save between two levels keeps it. PS2_COOP3_LEVEL_ALONE leaves the game's own way.
+    // nobody, +0x4F38: player 3 is still to come in), so that a quick save between two levels keeps it. PS2_COOP3_LEVEL_ALONE leaves the game's own way.
     if (ld32(kGlobals) >= 0x100000 && ld32(kGlobals) < kRamSize - 0x3000 && !std::getenv("PS2_COOP3_LEVEL_ALONE")) {
-        constexpr std::uint32_t kWho = kFree + 0x4F2C, kNobody = kFree + 0x4F30, kGone = kFree + 0x4F34;
+        constexpr std::uint32_t kWho = kFree + 0x4F2C, kNobody = kFree + 0x4F30, kGone = kFree + 0x4F34, kWaits = kFree + 0x4F38;
         const bool p1 = object(ld32(variable(0x7043))), p2 = object(ld32(variable(0x7044))), p3 = object(ld32(variable(kThird)));
         const std::uint32_t who = ld32(kWho) & 7, nobody = ld32(kNobody);
         if (p1 || p2 || p3) {
             if (nobody >= 60) {  // a level begins
-                if ((who & 4) && !p3) g_auto_start = 270, g_auto_from = ld32(variable(kThird));
+                st32(kWaits, (who & 4) && !p3 ? 1 : 0);
                 std::fprintf(stderr, "[coop3] a level begins: players %s%s%s were in the last one%s\n", who & 1 ? "1 " : "", who & 2 ? "2 " : "", who & 4 ? "3 " : "",
                              (who & 4) && !p3 ? "; player 3 comes in" : "");
             }
             st32(kNobody, 0);
-            if (p3) g_auto_start = 0;
+            if (p3) {
+                if (g_auto_start || ld32(kWaits)) g_came_alone = true;
+                g_auto_start = 0, st32(kWaits, 0);
+            } else if (ld32(kWaits) && g_pad.connected && !g_auto_start) {
+                // Until it is in: a level that opens with a scene, a talk or a notice takes nobody in before these end, however long they are.
+                g_auto_start = 90, g_auto_from = ld32(variable(kThird));
+            }
+            const bool waits = ld32(kWaits) && g_pad.connected;
             // in: kept; out for 10 s while the others play (left the game, not a fall): no longer
             std::uint32_t gone = ld32(kGone), now = who | (p1 ? 1 : 0) | (p2 ? 2 : 0) | (p3 ? 4 : 0);
             for (int i = 0; i < 3; ++i) {
                 const bool in = i == 0 ? p1 : i == 1 ? p2 : p3;
                 const std::uint32_t shift = 10 * i, n = gone >> shift & 0x3FF;
-                const std::uint32_t m = in ? 0 : std::min<std::uint32_t>(n + 1, 0x3FF);
+                const std::uint32_t m = in || (i == 2 && waits) ? 0 : std::min<std::uint32_t>(n + 1, 0x3FF);
                 gone = (gone & ~(0x3FFu << shift)) | m << shift;
                 if (m >= 600) now &= ~(1u << i);
             }
@@ -1440,7 +1557,7 @@ void start() {
 }
 
 void look_for_level(bool front_end) {
-    if (front_end) st32(kFree + 0x4F2C, 0);  // another game: player 2 comes in with Start again
+    if (front_end) st32(kFree + 0x4F2C, 0), st32(kFree + 0x4F38, 0);  // another game: player 2 comes in with Start again
     keep_players();
     auto &second = g_search.join, &at = g_search.at;
     if (second && !matches(second, kSecond, std::size(kSecond))) second = 0;
@@ -1495,14 +1612,16 @@ void frame() {
         }
     }
     keep_players();
-    // The pause asks for player 3 in kPauseThird: the same, 30 frames after it came in, so that the Start that brought it in does not pause
+    // The Start that brings player 3 in also opens the pause, which tells everybody that it came, as with player 2. Only when it comes into the next
+    // level by itself (keep_players presses Start for it) the pause, which asks for it in kPauseThird, does not see it for 30 frames.
     if (ld32(kGlobals) >= 0x100000 && ld32(kGlobals) < kRamSize - 0x3000) {
         static std::uint32_t was = 0, since = 0;
+        static bool quiet = false;
         const std::uint32_t three = ld32(variable(kThird)), here = object(three) ? three : 0;
+        if (here && here != was) quiet = g_auto_start || g_came_alone, g_came_alone = false;
         since = here && here == was ? std::min<std::uint32_t>(since + 1, 1000) : 0;
         was = here;
-        static const bool pauses = std::getenv("PS2_COOP3_JOIN_PAUSES") != nullptr;
-        st32(variable(kPauseThird), here && (since >= 30 || pauses) ? here : 0);
+        st32(variable(kPauseThird), here && (since >= 30 || !quiet) && g_start_ago < 30 ? here : 0);
         if (ld32(kPause) == (0x420E0000u | kThird)) st32(kPause, 0x420E0000u | kPauseThird);  // a state saved before
     }
     // The scripts come with each level, at a place of their own: 2 MB are looked through each frame until both are found, and again when a level replaced them.
@@ -1528,6 +1647,7 @@ void frame() {
     }
     g_search.absent = join && object(ld32(variable(0x7043))) ? 0 : std::min(g_search.absent + (join ? 1 : 5), kNoLevel);
     if (loop) move_lists();
+    if (const std::uint32_t left = ld32(kPair + 8)) st32(kPair + 8, left > kPairFrames ? 0 : left - 1);
     if (join) {
         next_fallen(join);
         if (!std::getenv("PS2_COOP3_TWO_RETURNS")) no_second_return();
@@ -1538,23 +1658,25 @@ void frame() {
         place_new(one ? one : b, a, 0);
         place_new(one ? one : a, b, 1);
         sample_low(one ? one : a ? a : b);
-        panel_under_talks(b, one ? one : a);
+        panel_under_talks(one, a, b);
         rescue(one ? one : b, a, one ? b : 0, 0);
         rescue(one ? one : a, b, one ? a : 0, 1);
-        // A scene holds the players (a message with 2: r8A = 1, with 3: r8A = 0, the mode in rA4), and some scenes let go only of players 1 and 2:
-        // player 3 stood held, with no panel, no ring and no control. When the others are free for a second, player 3 is let go too.
-        if (b) {
-            static unsigned held = 0;
-            const auto regs_of = [](std::uint32_t o) { const std::uint32_t r = o ? ld32(o + kFrame) : 0; return r >= 0x100000 && r < kRamSize - 0x400 ? r : 0u; };
-            const std::uint32_t r3 = regs_of(b), r1 = regs_of(one), r2 = regs_of(a), free_one = r1 ? r1 : r2;
-            const bool others_free = (r1 || r2) && (!r1 || ld32(r1 + 4 * 0x8A) == 0) && (!r2 || ld32(r2 + 4 * 0x8A) == 0);
-            held = r3 && ld32(r3 + 4 * 0x8A) == 1 && others_free ? held + 1 : 0;
-            if (held >= 60) {
-                held = 0;
-                st32(r3 + 4 * 0x8A, 0);
-                st32(r3 + 4 * 0xA4, ld32(free_one + 4 * 0xA4));
-                std::fprintf(stderr, "[coop3] player 3 was still held by a scene the others had left: let go\n");
-            }
+        // A scene holds the players (a message with 2, and 3 lets go), and some scenes let go only of players 1 and 2: player 3 stood held, with no
+        // panel, no ring and no control. When the others are free for a second, player 3 is let go too, and player 2
+        // in the same way (a state saved when the message had gone to the other).
+        if (b && !std::getenv("PS2_COOP3_NO_RELEASE")) {
+            static unsigned held[2] = {};
+            const std::uint32_t h1 = one ? hold_mark(one) : 0, h2 = a ? hold_mark(a) : 0, h3 = hold_mark(b);
+            const auto free_now = [](std::uint32_t h) { return !h || !ld32(h); };
+            const auto let_go = [&](int i, std::uint32_t h, bool others) {
+                held[i] = h && ld32(h) == 1 && others ? held[i] + 1 : 0;
+                if (held[i] < 60) return;
+                held[i] = 0;
+                st32(h, 0);
+                std::fprintf(stderr, "[coop3] player %d was still held by a scene the others had left: let go\n", i + 2);
+            };
+            let_go(0, h2, h1 && free_now(h1) && free_now(h3));
+            let_go(1, h3, (h1 || h2) && free_now(h1) && free_now(h2));
         }
         if (std::getenv("PS2_COOP3_TRACE")) {  // where the three are, every second
             static std::uint32_t frames = 0;
@@ -1567,6 +1689,8 @@ void frame() {
                     if (h && o >= 0x100000 && o < kRamSize - 0x400 && (ld32(o + 0xC) & 0x800) && (ld32(o + 0x10) & 0x200)) ++bodies;
                 }
                 const auto at = [](std::uint32_t o, int k) { return o ? real(ld32(o + kPlace + 4 * k)) : 0.0f; };
+                const auto hold = [](std::uint32_t o) { const std::uint32_t h = o ? hold_mark(o) : 0; return h ? ld32(h) : 9u; };
+                std::fprintf(stderr, "[coop3] held: %X %X %X\n", hold(one), hold(a), hold(b));
                 std::fprintf(stderr, "[coop3] players: 1 %s%.1f %.1f %.1f; 2 %s%.1f %.1f %.1f; 3 %s%.1f %.1f %.1f; %d player bodies; kept data 1 %X, 2 %X, 3 %X\n", one ? "" : "absent ",
                              at(one, 0), at(one, 1), at(one, 2), a ? "" : "absent ", at(a, 0), at(a, 1), at(a, 2), b ? "" : "absent ", at(b, 0), at(b, 1), at(b, 2), bodies,
                              ld32(variable(0x7047)), ld32(variable(0x7048)), ld32(variable(kThirdData)));

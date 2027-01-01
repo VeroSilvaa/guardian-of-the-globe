@@ -959,6 +959,26 @@ void read_keyboard(std::uint16_t &pressed, std::uint8_t &lx, std::uint8_t &ly, s
     }
 }
 
+// With three players, who is player 2 and who is player 3 is the order of their Start, not the order in which the system names the controllers: a
+// controller of nobody in the game that presses Start takes the first free place after player 1, and the one that waited there takes its own.
+// Who plays keeps the controller, also from one level to the next. PS2_COOP3_FIXED_PADS=1 (tests): the ports stay as they were given.
+void order_pads() {
+    static bool was[3] = {};
+    static const bool fixed = !ps2::os::env("PS2_COOP3_FIXED_PADS").empty();
+    bool start[3];
+    for (int i = 0; i < 3; ++i)
+        start[i] = g_pads[i] && SDL_GameControllerGetButton(g_pads[i], SDL_CONTROLLER_BUTTON_START) && !SDL_GameControllerGetButton(g_pads[i], SDL_CONTROLLER_BUTTON_BACK);
+    const bool pressed = start[2] && !was[2];
+    std::copy(std::begin(start), std::end(start), std::begin(was));
+    if (fixed || !pressed || g_menu.is_open() || ps2::lan::playing() || ps2::coop3::plays(1) || ps2::coop3::plays(2)) return;
+    if (start[1]) return;  // both at once: as they are
+    for (int i = 1; i < 3; ++i)
+        if (g_pads[i]) SDL_GameControllerRumble(g_pads[i], 0, 0, 0);
+    std::swap(g_pads[1], g_pads[2]);
+    std::swap(was[1], was[2]);
+    std::fprintf(stderr, "[pad] the controller of port 3 pressed Start first: now it is in port 2\n");
+}
+
 void poll_port(int port) {
     static bool plugged[3] = {};
     SDL_GameController *pad = g_pads[port];
@@ -1718,6 +1738,7 @@ void poll() {
     }
     window_stage("reading the controllers");
     const auto after_events = ps2::hitch::on() ? ps2::hitch::Clock::now() : ps2::hitch::Clock::time_point{};
+    if (ps2::coop3::on()) order_pads();
     poll_port(0);
     poll_port(1);
     if (ps2::coop3::on()) poll_port(2);
